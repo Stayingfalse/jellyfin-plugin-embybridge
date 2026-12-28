@@ -1,0 +1,159 @@
+# Emby Bridge — Jellyfin Plugin: Plan
+
+A **playback-only** Jellyfin plugin that surfaces a remote **Emby** server's library
+inside Jellyfin and relays playback on demand. It does **not** download, cache, or
+persist media files. It writes only a catalogue (`.strm` pointers + `.nfo` metadata +
+artwork) so the titles appear in Jellyfin, and proxies the playback stream through
+Jellyfin when you press play.
+
+> Scope boundary: this plugin uses the access the Emby account already has — playback.
+> It deliberately does **not** persist media, and is not a download/sync-to-disk tool.
+
+## How it fits the wider setup
+
+This plugin is one of two independent sources feeding a single Jellyfin instance:
+
+- **Acquired content** (handled in a separate workstream): `get-iplayer` + an
+  `rsync` bridge to iDrive e2, landing real media files in Jellyfin's own libraries.
+- **Emby Bridge** (this repo): a separate, playback-only window onto an existing
+  Emby server. No media written locally.
+
+Build here → hand the compiled plugin to the deploy workstream to install alongside
+everything else.
+
+## v1 scope (bare essentials)
+
+1. **Emby Connect authentication** via a dashboard config page:
+   - **PIN flow** (TV-style `emby.media/pin` sign-in) — primary.
+   - **Username/password fallback** (`POST https://connect.emby.media/service/user/authenticate`)
+     — documented, used as the known-good reference while the PIN shapes are confirmed.
+   - List linked servers (`GET https://connect.emby.media/service/servers?userId={ConnectUserId}`),
+     pick one, persist its `Url` + `AccessKey`.
+   - Exchange the Connect `AccessKey` for a local server session
+     (`GET {ServerUrl}/Connect/Exchange?format=json&ConnectUserId={ConnectUserId}`)
+     to obtain `LocalUserId` + `AccessToken`.
+2. **Library-filtered sync** (`IScheduledTask`, manual + scheduled):
+   - Config page lists the remote libraries (`GET Users/{id}/Views`); user ticks which to bridge.
+   - Page through `Users/{LocalUserId}/Items?Recursive=true&IncludeItemTypes=Movie&ParentId=…`
+     with `Fields=Overview,Genres,ProductionYear,ProviderIds,CommunityRating,OfficialRating,RunTimeTicks`.
+   - Write **folder-per-movie**: `.strm` + `movie.nfo` (incl. IMDb/TMDb IDs) + `poster.jpg` + `fanart.jpg`.
+3. **Stream relay** (`ApiController`):
+   - `GET /EmbyBridge/Stream/{itemId}` → relays `{ServerUrl}/emby/Videos/{itemId}/stream?Static=true`
+     with `X-Emby-Token`, forwarding `Range` and streaming to `Response.Body` (seeking works).
+
+**Filtering decision:** filter by **library** (whole-library selection). Metadata/artwork
+(`.nfo` + images) **pulled forward from v2** so a larger set identifies cleanly.
+
+### Explicitly out of v1
+- TV show / season / episode hierarchy
+- Stale-file cleanup / delta reconciliation (v1 adds + skips-existing only)
+- Multi-server management
+- Installable-repo packaging (dev = copy the built `.dll` in)
+
+## Architecture
+
+```
+┌──────────────┐   PIN / pwd auth    ┌────────────────────┐
+│ config page  │────────────────────▶│ connect.emby.media │
+│ (dashboard)  │   list servers      └────────────────────┘
+└──────┬───────┘
+       │ calls our own controller (server-side, avoids CORS/custom headers in browser)
+       ▼
+┌──────────────────────────────────────────────────────────┐
+│ EmbyBridgeController (ASP.NET)                             │
+│  • auth/password, auth/pin/start, auth/pin/poll            │
+│  • servers, select-server (→ Connect/Exchange)             │
+│  • libraries                                               │
+│  • Stream/{itemId}  ← playback relay (Range-aware)         │
+└──────┬───────────────────────────────────────────────────┘
+       │ exchanged AccessToken (X-Emby-Token)
+       ▼
+┌────────────────────┐    on-demand playback bytes    ┌──────────┐
+│ remote Emby server │───────────────────────────────▶│ Jellyfin │
+└────────────────────┘                                 │ player   │
+         ▲  sync task writes .strm/.nfo/art            └──────────┘
+         └──────────────────────────────────────────────┘
+```
+
+## Project structure
+
+```
+Jellyfin.Plugin.EmbyBridge/
+├── Plugin.cs                       # BasePlugin<PluginConfiguration>, IHasWebPages
+├── PluginServiceRegistrator.cs     # DI: HttpClient + ConnectClient
+├── Configuration/
+│   ├── PluginConfiguration.cs
+│   └── configPage.html
+├── EmbyConnect/
+│   ├── ConnectClient.cs            # auth (pwd + pin), servers, exchange
+│   └── Models/                     # Connect* / Exchange* / Pin* DTOs
+├── Api/
+│   └── EmbyBridgeController.cs      # config-page actions (+ Stream relay, later)
+└── ScheduledTasks/
+    └── LibrarySyncTask.cs           # (v1 step 2 — added after auth spike)
+build.yaml                          # plugin manifest (targetAbi)
+```
+
+## Auth flow detail
+
+### Username/password (fallback, documented)
+1. `POST https://connect.emby.media/service/user/authenticate`
+   headers: `X-Application: JellyfinBridge/1.0.0`, `Content-Type: application/json`
+   body: `{ "nameOrEmail": "...", "rawpw": "..." }`
+   → `ConnectAccessToken` (a.k.a. `AccessToken`) + `ConnectUserId` (a.k.a. `User.Id`).
+2. `GET https://connect.emby.media/service/servers?userId={ConnectUserId}`
+   headers: `X-Application`, `X-Connect-UserToken: {ConnectAccessToken}`
+   → servers, each with `Url` / `LocalAddress` / `RemoteAddress` + `AccessKey`.
+3. `GET {ServerUrl}/Connect/Exchange?format=json&ConnectUserId={ConnectUserId}`
+   headers: `X-Emby-Token: {AccessKey}`,
+   `X-Emby-Authorization: MediaBrowser Client="JellyfinBridge", Device="Jellyfin", DeviceId="{deviceId}", Version="1.0.0"`
+   → `LocalUserId` + `AccessToken` (local, per-server, used for everything after).
+
+### PIN (primary, lightly documented — SHAPES TO VERIFY)
+Best-known shape, implemented tolerantly and logged raw for reversing:
+1. `POST https://connect.emby.media/service/pin` — create: body/params `deviceId`, app name/version
+   → `{ Pin, DeviceId, IsConfirmed, IsExpired }`.
+2. Show `Pin`; user confirms at `https://emby.media/pin`.
+3. Poll `GET https://connect.emby.media/service/pin?deviceId={DeviceId}&pin={Pin}`
+   → `{ IsConfirmed, IsExpired }`.
+4. When confirmed: `POST https://connect.emby.media/service/pin/exchange`
+   body/params `deviceId`, `pin` → Connect token + user id (then servers + exchange as above).
+
+## Gotchas (track as we go)
+
+- **PIN endpoints under-documented.** Confirm exact paths/casing by capturing real
+  traffic from Emby Theater / an Emby TV app with mitmproxy/Fiddler. The pwd path is
+  the known-good reference. `ConnectClient` logs raw PIN responses to help reverse them.
+- **`X-Emby-Authorization` format is strict** — `MediaBrowser Client="…", Device="…",
+  DeviceId="…", Version="…"`; malformed → opaque 401. Use one **persisted `DeviceId`**.
+- **`AccessKey` is per-server** (from the `/service/servers` entry), not the Connect token.
+- **Tokens expire** → persist `AccessKey` + `ConnectUserId`, **re-exchange on 401**.
+- **Local vs. remote URL** — `/service/servers` returns both; pick deliberately (likely remote).
+- **Cross-origin:** all `connect.emby.media` calls happen **server-side** in our controller,
+  not from the config page's browser JS.
+- **Jellyfin ABI / framework:** target `net8.0`, `Jellyfin.Controller` matching the server
+  (10.10.x), `build.yaml` `targetAbi` aligned, or the plugin won't load.
+- **Relay auth:** Jellyfin's player fetches the `.strm` URL; plan `[AllowAnonymous]` +
+  localhost/shared-secret binding rather than Jellyfin auth on the relay route.
+- **`.nfo` matching:** rely on **ProviderIds** (IMDb/TMDb) for exact identification;
+  set the Jellyfin library to **prefer local metadata/images** so it doesn't re-scrape.
+- **Secrets at rest:** Jellyfin stores plugin config as **plaintext XML** (no secret vault).
+  Don't claim encryption; lock down `config/plugins/configurations/` file perms.
+- **Relay streaming:** `HttpCompletionOption.ResponseHeadersRead` + copy to `Response.Body`;
+  forward `Range`, copy `206`/`Content-Range`/`Content-Length`/`Accept-Ranges`/`Content-Type`.
+
+## v2 roadmap (still playback-only)
+- TV hierarchy: Series → Season → Episode `.strm` layout + naming.
+- Richer metadata/artwork edge cases; items lacking ProviderIds.
+- **Stale `.strm` cleanup / delta sync** when titles disappear from Emby.
+- Hardened auth: auto re-exchange, clear "reconnect" state on config page, backoff.
+- Multi-server selection + per-server libraries.
+- Playback polish: subtitle/audio stream passthrough, direct-play profile tuning.
+- Installable plugin repo (zipped package + manifest served from a URL).
+
+## Build & deploy handoff
+- Build: `dotnet publish -c Release` → `Jellyfin.Plugin.EmbyBridge.dll` (the deliverable).
+- Deploy (other workstream): drop the `.dll` (+ `meta.json`) into Jellyfin's
+  `config/plugins/EmbyBridge/` (Docker: the mapped plugins volume), restart Jellyfin.
+- Then: add the sync directory as a **Movies** library set to prefer local metadata,
+  sign in on the plugin config page, pick libraries, run the sync task.

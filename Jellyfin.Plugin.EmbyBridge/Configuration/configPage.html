@@ -1,0 +1,279 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="utf-8" />
+    <title>Emby Bridge</title>
+</head>
+<body>
+<div id="embyBridgeConfigPage"
+     data-role="page"
+     class="page type-interior pluginConfigurationPage"
+     data-require="emby-input,emby-button,emby-checkbox">
+    <div data-role="content">
+        <div class="content-primary">
+
+            <h2 style="margin-bottom:.5em;">Emby Bridge</h2>
+            <p style="opacity:.8;max-width:50em;">
+                Playback-only bridge to a remote Emby server. Sign in with Emby Connect,
+                pick a server, then choose which libraries to surface in Jellyfin.
+                No media is downloaded or stored &mdash; playback is relayed on demand.
+            </p>
+
+            <div id="ebStatus" style="margin:1em 0;padding:.75em 1em;border-radius:6px;background:rgba(0,0,0,.15);"></div>
+            <div id="ebError" style="display:none;margin:1em 0;padding:.75em 1em;border-radius:6px;background:rgba(200,40,40,.2);"></div>
+
+            <!-- ============ SIGN IN ============ -->
+            <div id="ebSignIn">
+                <h3>1. Sign in to Emby Connect</h3>
+
+                <fieldset style="border:1px solid rgba(255,255,255,.1);border-radius:6px;padding:1em;margin-bottom:1em;">
+                    <legend>PIN sign-in (recommended)</legend>
+                    <button is="emby-button" type="button" id="ebPinStart" class="raised button-submit block">
+                        <span>Get a PIN</span>
+                    </button>
+                    <div id="ebPinBox" style="display:none;margin-top:1em;">
+                        <p>On any device, go to <a id="ebPinUrl" href="https://emby.media/pin" target="_blank" rel="noopener">emby.media/pin</a>
+                           and enter this code:</p>
+                        <p style="font-size:2em;font-weight:bold;letter-spacing:.15em;" id="ebPinCode">----</p>
+                        <p id="ebPinWait" style="opacity:.8;">Waiting for confirmation&hellip;</p>
+                    </div>
+                </fieldset>
+
+                <fieldset style="border:1px solid rgba(255,255,255,.1);border-radius:6px;padding:1em;">
+                    <legend>Username / password (fallback)</legend>
+                    <div class="inputContainer">
+                        <input is="emby-input" type="text" id="ebName" label="Emby Connect username or email" />
+                    </div>
+                    <div class="inputContainer">
+                        <input is="emby-input" type="password" id="ebPass" label="Password" />
+                    </div>
+                    <button is="emby-button" type="button" id="ebPwdSignIn" class="raised block">
+                        <span>Sign in</span>
+                    </button>
+                </fieldset>
+            </div>
+
+            <!-- ============ SERVER PICKER ============ -->
+            <div id="ebServers" style="display:none;">
+                <h3>2. Choose your server</h3>
+                <div id="ebServerList"></div>
+                <label style="display:block;margin:.75em 0;">
+                    <input type="checkbox" is="emby-checkbox" id="ebPreferRemote" checked />
+                    <span>Use the server's remote (internet) address</span>
+                </label>
+                <button is="emby-button" type="button" id="ebLink" class="raised button-submit block">
+                    <span>Link selected server</span>
+                </button>
+            </div>
+
+            <!-- ============ LIBRARIES ============ -->
+            <div id="ebLibraries" style="display:none;">
+                <h3>3. Libraries to bridge</h3>
+                <div id="ebLibraryList"></div>
+                <div class="inputContainer" style="margin-top:1em;">
+                    <input is="emby-input" type="text" id="ebSyncDir" label="Local sync directory (where .strm/.nfo/artwork are written)" />
+                </div>
+                <button is="emby-button" type="button" id="ebSaveLibs" class="raised button-submit block">
+                    <span>Save</span>
+                </button>
+            </div>
+
+            <div style="margin-top:2em;">
+                <button is="emby-button" type="button" id="ebSignOut" class="raised block" style="display:none;">
+                    <span>Sign out / reset</span>
+                </button>
+            </div>
+
+        </div>
+    </div>
+
+    <script type="text/javascript">
+        (function () {
+            var PLUGIN_ID = 'c1be769a-cb4a-4943-bf07-34785f6632ad';
+            var page = document.querySelector('#embyBridgeConfigPage');
+            var pollTimer = null;
+
+            function $(sel) { return page.querySelector(sel); }
+            function url(path) { return ApiClient.getUrl('EmbyBridge/' + path); }
+
+            function showError(msg) {
+                var el = $('#ebError');
+                el.textContent = msg;
+                el.style.display = 'block';
+            }
+            function clearError() { $('#ebError').style.display = 'none'; }
+
+            function api(method, path, body) {
+                var opts = { type: method, url: url(path), dataType: 'json' };
+                if (body !== undefined) {
+                    opts.data = JSON.stringify(body);
+                    opts.contentType = 'application/json';
+                }
+                return ApiClient.ajax(opts);
+            }
+
+            // ---- rendering ----
+            function renderStatus(s) {
+                var txt;
+                if (s.serverLinked) {
+                    txt = 'Linked to <strong>' + (s.serverName || s.serverUrl) + '</strong> (' + s.serverUrl + ').';
+                } else if (s.connectLinked) {
+                    txt = 'Signed in to Emby Connect. Choose a server below.';
+                } else {
+                    txt = 'Not signed in.';
+                }
+                $('#ebStatus').innerHTML = txt;
+                $('#ebSignIn').style.display = s.connectLinked ? 'none' : 'block';
+                $('#ebServers').style.display = (s.connectLinked && !s.serverLinked) ? 'block' : 'none';
+                $('#ebLibraries').style.display = s.serverLinked ? 'block' : 'none';
+                $('#ebSignOut').style.display = (s.connectLinked || s.serverLinked) ? 'inline-flex' : 'none';
+                if (s.serverLinked) {
+                    if (s.syncDirectory) { $('#ebSyncDir').value = s.syncDirectory; }
+                    loadLibraries();
+                }
+            }
+
+            function renderServers(servers) {
+                var html = '';
+                if (!servers || !servers.length) {
+                    html = '<p>No servers are linked to this Connect account.</p>';
+                } else {
+                    servers.forEach(function (s, i) {
+                        html += '<label style="display:block;margin:.4em 0;">'
+                            + '<input type="radio" name="ebServer" value="' + s.systemId + '"'
+                            + (i === 0 ? ' checked' : '') + ' /> '
+                            + '<strong>' + (s.name || s.systemId) + '</strong>'
+                            + (s.remoteUrl ? ' <span style="opacity:.7;">' + s.remoteUrl + '</span>' : '')
+                            + '</label>';
+                    });
+                }
+                $('#ebServerList').innerHTML = html;
+            }
+
+            function renderLibraries(data) {
+                var selected = data.selectedLibraryIds || [];
+                var html = '';
+                (data.libraries || []).forEach(function (l) {
+                    var checked = selected.indexOf(l.id) !== -1 ? ' checked' : '';
+                    html += '<label style="display:block;margin:.3em 0;">'
+                        + '<input type="checkbox" class="ebLib" value="' + l.id + '"' + checked + ' /> '
+                        + (l.name || l.id)
+                        + (l.type ? ' <span style="opacity:.6;">(' + l.type + ')</span>' : '')
+                        + '</label>';
+                });
+                $('#ebLibraryList').innerHTML = html || '<p>No libraries found.</p>';
+            }
+
+            // ---- actions ----
+            function refreshStatus() {
+                return api('GET', 'Status').then(renderStatus);
+            }
+
+            function loadLibraries() {
+                api('GET', 'Libraries').then(renderLibraries).catch(function (e) {
+                    showError(parseError(e) || 'Could not list libraries.');
+                });
+            }
+
+            function parseError(xhr) {
+                try { return JSON.parse(xhr.responseText).error; } catch (e) { return null; }
+            }
+
+            function stopPoll() { if (pollTimer) { clearInterval(pollTimer); pollTimer = null; } }
+
+            function onConnected(resp) {
+                stopPoll();
+                Dashboard.hideLoadingMsg();
+                renderServers(resp.servers);
+                $('#ebSignIn').style.display = 'none';
+                $('#ebServers').style.display = 'block';
+                $('#ebSignOut').style.display = 'inline-flex';
+                $('#ebStatus').innerHTML = 'Signed in to Emby Connect. Choose a server below.';
+            }
+
+            // PIN
+            $('#ebPinStart').addEventListener('click', function () {
+                clearError();
+                Dashboard.showLoadingMsg();
+                api('POST', 'Auth/Pin/Start').then(function (r) {
+                    Dashboard.hideLoadingMsg();
+                    $('#ebPinCode').textContent = r.pin || '----';
+                    if (r.confirmUrl) { $('#ebPinUrl').href = r.confirmUrl; }
+                    $('#ebPinBox').style.display = 'block';
+                    stopPoll();
+                    pollTimer = setInterval(function () {
+                        api('GET', 'Auth/Pin/Poll?pin=' + encodeURIComponent(r.pin)).then(function (p) {
+                            if (p.connectLinked) { onConnected(p); }
+                            else if (p.expired) { stopPoll(); $('#ebPinWait').textContent = 'PIN expired. Get a new one.'; }
+                        }).catch(function (e) { stopPoll(); showError(parseError(e) || 'PIN sign-in failed.'); });
+                    }, 3000);
+                }).catch(function (e) {
+                    Dashboard.hideLoadingMsg();
+                    showError(parseError(e) || 'Could not create a PIN. Use the password option.');
+                });
+            });
+
+            // Password
+            $('#ebPwdSignIn').addEventListener('click', function () {
+                clearError();
+                Dashboard.showLoadingMsg();
+                api('POST', 'Auth/Password', {
+                    NameOrEmail: $('#ebName').value,
+                    Password: $('#ebPass').value
+                }).then(onConnected).catch(function (e) {
+                    Dashboard.hideLoadingMsg();
+                    showError(parseError(e) || 'Sign-in failed.');
+                });
+            });
+
+            // Link server
+            $('#ebLink').addEventListener('click', function () {
+                clearError();
+                var sel = page.querySelector('input[name="ebServer"]:checked');
+                if (!sel) { showError('Select a server first.'); return; }
+                Dashboard.showLoadingMsg();
+                api('POST', 'SelectServer', {
+                    SystemId: sel.value,
+                    PreferRemote: $('#ebPreferRemote').checked
+                }).then(function () {
+                    Dashboard.hideLoadingMsg();
+                    refreshStatus();
+                }).catch(function (e) {
+                    Dashboard.hideLoadingMsg();
+                    showError(parseError(e) || 'Could not link that server.');
+                });
+            });
+
+            // Save libraries
+            $('#ebSaveLibs').addEventListener('click', function () {
+                clearError();
+                var ids = Array.prototype.slice.call(page.querySelectorAll('.ebLib:checked')).map(function (c) { return c.value; });
+                Dashboard.showLoadingMsg();
+                api('POST', 'Libraries', { LibraryIds: ids, SyncDirectory: $('#ebSyncDir').value }).then(function () {
+                    Dashboard.hideLoadingMsg();
+                    Dashboard.alert('Saved.');
+                }).catch(function (e) {
+                    Dashboard.hideLoadingMsg();
+                    showError(parseError(e) || 'Could not save.');
+                });
+            });
+
+            // Sign out
+            $('#ebSignOut').addEventListener('click', function () {
+                clearError();
+                stopPoll();
+                api('POST', 'SignOut').then(function () {
+                    $('#ebPinBox').style.display = 'none';
+                    refreshStatus();
+                });
+            });
+
+            page.addEventListener('viewshow', function () {
+                clearError();
+                refreshStatus();
+            });
+        })();
+    </script>
+</div>
+</body>
+</html>

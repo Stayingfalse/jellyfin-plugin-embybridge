@@ -1,0 +1,357 @@
+using System;
+using System.Linq;
+using System.Net.Mime;
+using System.Threading;
+using System.Threading.Tasks;
+using Jellyfin.Plugin.EmbyBridge.Configuration;
+using Jellyfin.Plugin.EmbyBridge.EmbyConnect;
+using Microsoft.AspNetCore.Authorization;
+using Microsoft.AspNetCore.Mvc;
+using Microsoft.Extensions.Logging;
+
+namespace Jellyfin.Plugin.EmbyBridge.Api;
+
+/// <summary>
+/// Dashboard-facing endpoints that drive the Emby Connect sign-in from the plugin
+/// config page. All Connect/server calls happen here (server-side), never in the
+/// browser. Requires an elevated (admin) Jellyfin session.
+/// </summary>
+[ApiController]
+[Authorize(Policy = "RequiresElevation")]
+[Route("EmbyBridge")]
+[Produces(MediaTypeNames.Application.Json)]
+public class EmbyBridgeController : ControllerBase
+{
+    private readonly ConnectClient _connect;
+    private readonly ILogger<EmbyBridgeController> _logger;
+
+    /// <summary>
+    /// Initializes a new instance of the <see cref="EmbyBridgeController"/> class.
+    /// </summary>
+    /// <param name="connect">The Emby Connect client.</param>
+    /// <param name="logger">The logger.</param>
+    public EmbyBridgeController(ConnectClient connect, ILogger<EmbyBridgeController> logger)
+    {
+        _connect = connect;
+        _logger = logger;
+    }
+
+    private static PluginConfiguration Config => Plugin.Instance!.Configuration;
+
+    private static void Save() => Plugin.Instance!.SaveConfiguration();
+
+    // --------------------------------------------------------------- status
+
+    /// <summary>Gets the current (sanitized) link status. No tokens are returned.</summary>
+    /// <returns>The status.</returns>
+    [HttpGet("Status")]
+    public ActionResult<object> GetStatus()
+    {
+        var c = Config;
+        return Ok(new
+        {
+            connectLinked = !string.IsNullOrEmpty(c.ConnectUserId) && !string.IsNullOrEmpty(c.ConnectUserToken),
+            serverLinked = c.IsServerLinked,
+            serverName = c.ServerName,
+            serverUrl = c.ServerUrl,
+            syncDirectory = c.SyncDirectory,
+            selectedLibraryIds = c.SelectedLibraryIds
+        });
+    }
+
+    // ------------------------------------------------------- password sign-in
+
+    /// <summary>Signs in with Emby Connect username/email + password.</summary>
+    /// <param name="request">The credentials.</param>
+    /// <param name="cancellationToken">A cancellation token.</param>
+    /// <returns>The linked servers.</returns>
+    [HttpPost("Auth/Password")]
+    public async Task<ActionResult<object>> AuthPassword(
+        [FromBody] PasswordRequest request, CancellationToken cancellationToken)
+    {
+        if (request is null || string.IsNullOrWhiteSpace(request.NameOrEmail) || string.IsNullOrEmpty(request.Password))
+        {
+            return BadRequest(new { error = "Username/email and password are required." });
+        }
+
+        var deviceId = EnsureDeviceId();
+        try
+        {
+            var auth = await _connect.AuthenticatePasswordAsync(
+                request.NameOrEmail, request.Password, deviceId, cancellationToken).ConfigureAwait(false);
+            return await StoreConnectAndListServers(auth, cancellationToken).ConfigureAwait(false);
+        }
+        catch (ConnectClient.ConnectException ex)
+        {
+            _logger.LogWarning(ex, "Password sign-in failed");
+            return StatusCode(502, new { error = $"Emby Connect sign-in failed ({(int)ex.StatusCode})." });
+        }
+    }
+
+    // ------------------------------------------------------------ pin sign-in
+
+    /// <summary>Starts the PIN sign-in flow and returns the code to display.</summary>
+    /// <param name="cancellationToken">A cancellation token.</param>
+    /// <returns>The PIN and device id.</returns>
+    [HttpPost("Auth/Pin/Start")]
+    public async Task<ActionResult<object>> PinStart(CancellationToken cancellationToken)
+    {
+        var deviceId = EnsureDeviceId();
+        try
+        {
+            var pin = await _connect.CreatePinAsync(deviceId, cancellationToken).ConfigureAwait(false);
+            return Ok(new { pin = pin.Pin, deviceId, confirmUrl = "https://emby.media/pin" });
+        }
+        catch (ConnectClient.ConnectException ex)
+        {
+            _logger.LogWarning(ex, "PIN create failed");
+            return StatusCode(502, new { error = $"Could not create a PIN ({(int)ex.StatusCode}). Use the password option below." });
+        }
+    }
+
+    /// <summary>Polls PIN confirmation; on success, lists the linked servers.</summary>
+    /// <param name="pin">The PIN code.</param>
+    /// <param name="cancellationToken">A cancellation token.</param>
+    /// <returns>Confirmation state and, once confirmed, the servers.</returns>
+    [HttpGet("Auth/Pin/Poll")]
+    public async Task<ActionResult<object>> PinPoll([FromQuery] string pin, CancellationToken cancellationToken)
+    {
+        if (string.IsNullOrWhiteSpace(pin))
+        {
+            return BadRequest(new { error = "pin is required." });
+        }
+
+        var deviceId = EnsureDeviceId();
+        try
+        {
+            var status = await _connect.GetPinStatusAsync(deviceId, pin, cancellationToken).ConfigureAwait(false);
+            if (status.IsExpired)
+            {
+                return Ok(new { confirmed = false, expired = true });
+            }
+
+            if (!status.IsConfirmed)
+            {
+                return Ok(new { confirmed = false, expired = false });
+            }
+
+            var auth = await _connect.ExchangePinAsync(deviceId, pin, cancellationToken).ConfigureAwait(false);
+            var servers = await StoreConnectAndListServers(auth, cancellationToken).ConfigureAwait(false);
+            return servers;
+        }
+        catch (ConnectClient.ConnectException ex)
+        {
+            _logger.LogWarning(ex, "PIN poll/exchange failed");
+            return StatusCode(502, new { error = $"PIN sign-in failed ({(int)ex.StatusCode})." });
+        }
+    }
+
+    // ------------------------------------------------------- server selection
+
+    /// <summary>Selects a target server and exchanges for a local session.</summary>
+    /// <param name="request">The selection.</param>
+    /// <param name="cancellationToken">A cancellation token.</param>
+    /// <returns>The link result.</returns>
+    [HttpPost("SelectServer")]
+    public async Task<ActionResult<object>> SelectServer(
+        [FromBody] SelectServerRequest request, CancellationToken cancellationToken)
+    {
+        if (request is null || string.IsNullOrWhiteSpace(request.SystemId))
+        {
+            return BadRequest(new { error = "systemId is required." });
+        }
+
+        var c = Config;
+        if (string.IsNullOrEmpty(c.ConnectUserId) || string.IsNullOrEmpty(c.ConnectUserToken))
+        {
+            return BadRequest(new { error = "Not signed in to Emby Connect." });
+        }
+
+        var deviceId = EnsureDeviceId();
+        try
+        {
+            var servers = await _connect.GetServersAsync(
+                c.ConnectUserId, c.ConnectUserToken, deviceId, cancellationToken).ConfigureAwait(false);
+            var server = servers.FirstOrDefault(s =>
+                string.Equals(s.SystemId, request.SystemId, StringComparison.OrdinalIgnoreCase)
+                || string.Equals(s.Id, request.SystemId, StringComparison.OrdinalIgnoreCase));
+            if (server is null)
+            {
+                return NotFound(new { error = "That server is no longer linked to this Connect account." });
+            }
+
+            var url = server.ResolveUrl(request.PreferRemote);
+            if (string.IsNullOrEmpty(url) || string.IsNullOrEmpty(server.AccessKey))
+            {
+                return StatusCode(502, new { error = "The selected server has no usable URL or access key." });
+            }
+
+            var exchange = await _connect.ExchangeAsync(
+                url, c.ConnectUserId, server.AccessKey, deviceId, cancellationToken).ConfigureAwait(false);
+            if (string.IsNullOrEmpty(exchange.AccessToken) || string.IsNullOrEmpty(exchange.LocalUserId))
+            {
+                return StatusCode(502, new { error = "Exchange did not return a local session." });
+            }
+
+            c.ServerSystemId = server.SystemId ?? string.Empty;
+            c.ServerName = server.Name ?? url;
+            c.ServerUrl = url;
+            c.AccessKey = server.AccessKey!;
+            c.LocalUserId = exchange.LocalUserId!;
+            c.AccessToken = exchange.AccessToken!;
+            Save();
+
+            _logger.LogInformation("Emby Bridge linked to server {Name} ({Url})", c.ServerName, c.ServerUrl);
+            return Ok(new { serverLinked = true, serverName = c.ServerName, serverUrl = c.ServerUrl });
+        }
+        catch (ConnectClient.ConnectException ex)
+        {
+            _logger.LogWarning(ex, "Server selection/exchange failed");
+            return StatusCode(502, new { error = $"Could not link that server ({(int)ex.StatusCode})." });
+        }
+    }
+
+    // --------------------------------------------------------------- libraries
+
+    /// <summary>Lists the linked server's libraries (views).</summary>
+    /// <param name="cancellationToken">A cancellation token.</param>
+    /// <returns>The libraries.</returns>
+    [HttpGet("Libraries")]
+    public async Task<ActionResult<object>> GetLibraries(CancellationToken cancellationToken)
+    {
+        var c = Config;
+        if (!c.IsServerLinked)
+        {
+            return BadRequest(new { error = "No server linked yet." });
+        }
+
+        try
+        {
+            var views = await _connect.GetViewsAsync(
+                c.ServerUrl, c.LocalUserId, c.AccessToken, EnsureDeviceId(), cancellationToken).ConfigureAwait(false);
+            return Ok(new
+            {
+                libraries = views.Select(v => new { id = v.Id, name = v.Name, type = v.CollectionType }),
+                selectedLibraryIds = c.SelectedLibraryIds
+            });
+        }
+        catch (ConnectClient.ConnectException ex)
+        {
+            // 401 here most likely means the exchanged token expired — re-exchange handled in a later step.
+            _logger.LogWarning(ex, "Listing libraries failed");
+            return StatusCode(502, new { error = $"Could not list libraries ({(int)ex.StatusCode}).", needsReauth = (int)ex.StatusCode == 401 });
+        }
+    }
+
+    /// <summary>Saves the selected libraries and sync directory.</summary>
+    /// <param name="request">The settings.</param>
+    /// <returns>Ok.</returns>
+    [HttpPost("Libraries")]
+    public ActionResult<object> SaveLibraries([FromBody] SaveLibrariesRequest request)
+    {
+        if (request is null)
+        {
+            return BadRequest(new { error = "Body required." });
+        }
+
+        var c = Config;
+        c.SelectedLibraryIds = request.LibraryIds ?? Array.Empty<string>();
+        c.SyncDirectory = request.SyncDirectory?.Trim() ?? string.Empty;
+        Save();
+        return Ok(new { saved = true });
+    }
+
+    // ----------------------------------------------------------------- sign out
+
+    /// <summary>Clears all stored Connect/server credentials and selections.</summary>
+    /// <returns>Ok.</returns>
+    [HttpPost("SignOut")]
+    public ActionResult<object> ResetLink()
+    {
+        var c = Config;
+        c.ConnectUserId = string.Empty;
+        c.ConnectUserToken = string.Empty;
+        c.ServerSystemId = string.Empty;
+        c.ServerName = string.Empty;
+        c.ServerUrl = string.Empty;
+        c.AccessKey = string.Empty;
+        c.LocalUserId = string.Empty;
+        c.AccessToken = string.Empty;
+        c.SelectedLibraryIds = Array.Empty<string>();
+        Save();
+        return Ok(new { signedOut = true });
+    }
+
+    // ------------------------------------------------------------------ shared
+
+    private async Task<ActionResult<object>> StoreConnectAndListServers(
+        EmbyConnect.Models.ConnectAuthResult auth, CancellationToken cancellationToken)
+    {
+        var token = auth.ResolveToken();
+        var userId = auth.ResolveUserId();
+        if (string.IsNullOrEmpty(token) || string.IsNullOrEmpty(userId))
+        {
+            return StatusCode(502, new { error = "Emby Connect did not return a usable token." });
+        }
+
+        var c = Config;
+        c.ConnectUserId = userId;
+        c.ConnectUserToken = token;
+        Save();
+
+        var servers = await _connect.GetServersAsync(userId, token, EnsureDeviceId(), cancellationToken).ConfigureAwait(false);
+        return Ok(new
+        {
+            connectLinked = true,
+            servers = servers.Select(s => new
+            {
+                systemId = string.IsNullOrEmpty(s.SystemId) ? s.Id : s.SystemId,
+                name = s.Name,
+                remoteUrl = s.RemoteAddress ?? s.Url,
+                localUrl = s.LocalAddress
+            })
+        });
+    }
+
+    private string EnsureDeviceId()
+    {
+        var c = Config;
+        if (string.IsNullOrEmpty(c.DeviceId))
+        {
+            c.DeviceId = Guid.NewGuid().ToString("N");
+            Save();
+        }
+
+        return c.DeviceId;
+    }
+
+    /// <summary>Password sign-in request body.</summary>
+    public class PasswordRequest
+    {
+        /// <summary>Gets or sets the Connect username or email.</summary>
+        public string NameOrEmail { get; set; } = string.Empty;
+
+        /// <summary>Gets or sets the password.</summary>
+        public string Password { get; set; } = string.Empty;
+    }
+
+    /// <summary>Server selection request body.</summary>
+    public class SelectServerRequest
+    {
+        /// <summary>Gets or sets the chosen server's system id.</summary>
+        public string SystemId { get; set; } = string.Empty;
+
+        /// <summary>Gets or sets a value indicating whether to prefer the remote (WAN) URL.</summary>
+        public bool PreferRemote { get; set; } = true;
+    }
+
+    /// <summary>Save-libraries request body.</summary>
+    public class SaveLibrariesRequest
+    {
+        /// <summary>Gets or sets the selected library ids.</summary>
+        public string[]? LibraryIds { get; set; }
+
+        /// <summary>Gets or sets the local sync directory.</summary>
+        public string? SyncDirectory { get; set; }
+    }
+}

@@ -1,0 +1,163 @@
+using System.Collections.Generic;
+using System.Text.Json.Serialization;
+
+namespace Jellyfin.Plugin.EmbyBridge.EmbyConnect.Models;
+
+/// <summary>
+/// Result of an Emby Connect authentication (password or PIN exchange).
+/// The exact shape varies by endpoint/version, so this tolerates both the
+/// documented <c>ConnectAccessToken</c>/<c>ConnectUserId</c> and the
+/// <c>AccessToken</c>/<c>User.Id</c> shapes seen in the wild.
+/// </summary>
+public class ConnectAuthResult
+{
+    /// <summary>Gets or sets the token under the <c>AccessToken</c> key.</summary>
+    [JsonPropertyName("AccessToken")]
+    public string? AccessToken { get; set; }
+
+    /// <summary>Gets or sets the token under the <c>ConnectAccessToken</c> key.</summary>
+    [JsonPropertyName("ConnectAccessToken")]
+    public string? ConnectAccessToken { get; set; }
+
+    /// <summary>Gets or sets the user id under the <c>ConnectUserId</c> key.</summary>
+    [JsonPropertyName("ConnectUserId")]
+    public string? ConnectUserId { get; set; }
+
+    /// <summary>Gets or sets the nested user object (its <c>Id</c> is the user id).</summary>
+    [JsonPropertyName("User")]
+    public ConnectUser? User { get; set; }
+
+    /// <summary>Resolves the Connect user token from whichever key is present.</summary>
+    /// <returns>The token, or an empty string.</returns>
+    public string ResolveToken() => FirstNonEmpty(ConnectAccessToken, AccessToken);
+
+    /// <summary>Resolves the Connect user id from whichever key is present.</summary>
+    /// <returns>The user id, or an empty string.</returns>
+    public string ResolveUserId() => FirstNonEmpty(ConnectUserId, User?.Id);
+
+    private static string FirstNonEmpty(string? a, string? b)
+        => !string.IsNullOrEmpty(a) ? a! : (b ?? string.Empty);
+}
+
+/// <summary>A nested Emby Connect user object.</summary>
+public class ConnectUser
+{
+    /// <summary>Gets or sets the user id.</summary>
+    [JsonPropertyName("Id")]
+    public string? Id { get; set; }
+}
+
+/// <summary>A server linked to an Emby Connect account.</summary>
+public class ConnectServer
+{
+    /// <summary>Gets or sets the Connect record id.</summary>
+    [JsonPropertyName("Id")]
+    public string? Id { get; set; }
+
+    /// <summary>Gets or sets the server's system id.</summary>
+    [JsonPropertyName("SystemId")]
+    public string? SystemId { get; set; }
+
+    /// <summary>Gets or sets the server's display name.</summary>
+    [JsonPropertyName("Name")]
+    public string? Name { get; set; }
+
+    /// <summary>Gets or sets the primary (WAN) URL.</summary>
+    [JsonPropertyName("Url")]
+    public string? Url { get; set; }
+
+    /// <summary>Gets or sets the local (LAN) address.</summary>
+    [JsonPropertyName("LocalAddress")]
+    public string? LocalAddress { get; set; }
+
+    /// <summary>Gets or sets the remote (WAN) address.</summary>
+    [JsonPropertyName("RemoteAddress")]
+    public string? RemoteAddress { get; set; }
+
+    /// <summary>Gets or sets the per-server Connect access key used for the exchange.</summary>
+    [JsonPropertyName("AccessKey")]
+    public string? AccessKey { get; set; }
+
+    /// <summary>Chooses the best base URL for this server (prefers remote).</summary>
+    /// <param name="preferRemote">Whether to prefer the WAN address.</param>
+    /// <returns>A base URL with any trailing slash removed.</returns>
+    public string ResolveUrl(bool preferRemote = true)
+    {
+        var candidates = preferRemote
+            ? new[] { RemoteAddress, Url, LocalAddress }
+            : new[] { LocalAddress, Url, RemoteAddress };
+        foreach (var c in candidates)
+        {
+            if (!string.IsNullOrWhiteSpace(c))
+            {
+                return c!.TrimEnd('/');
+            }
+        }
+
+        return string.Empty;
+    }
+}
+
+/// <summary>Result of exchanging a Connect access key for a local server session.</summary>
+public class ExchangeResult
+{
+    /// <summary>Gets or sets the local user id on the target server.</summary>
+    [JsonPropertyName("LocalUserId")]
+    public string? LocalUserId { get; set; }
+
+    /// <summary>Gets or sets the local access token for the target server.</summary>
+    [JsonPropertyName("AccessToken")]
+    public string? AccessToken { get; set; }
+}
+
+/// <summary>
+/// Result of a PIN create/poll. Field names are best-known and may need adjustment
+/// once the live payloads are confirmed (see docs/PLAN.md gotchas).
+/// </summary>
+public class PinResult
+{
+    /// <summary>Gets or sets the PIN code the user types at emby.media/pin.</summary>
+    [JsonPropertyName("Pin")]
+    public string? Pin { get; set; }
+
+    /// <summary>Gets or sets the device id bound to this PIN.</summary>
+    [JsonPropertyName("DeviceId")]
+    public string? DeviceId { get; set; }
+
+    /// <summary>Gets or sets a value indicating whether the PIN has been confirmed.</summary>
+    [JsonPropertyName("IsConfirmed")]
+    public bool IsConfirmed { get; set; }
+
+    /// <summary>Gets or sets a value indicating whether the PIN has expired.</summary>
+    [JsonPropertyName("IsExpired")]
+    public bool IsExpired { get; set; }
+}
+
+/// <summary>A library/view on the target server (from Users/{id}/Views).</summary>
+public class ServerView
+{
+    /// <summary>Gets or sets the view id (used as ParentId when syncing).</summary>
+    [JsonPropertyName("Id")]
+    public string? Id { get; set; }
+
+    /// <summary>Gets or sets the view name.</summary>
+    [JsonPropertyName("Name")]
+    public string? Name { get; set; }
+
+    /// <summary>Gets or sets the collection type (movies, tvshows, …).</summary>
+    [JsonPropertyName("CollectionType")]
+    public string? CollectionType { get; set; }
+}
+
+/// <summary>A paged items envelope (from Users/{id}/Items and Users/{id}/Views).</summary>
+/// <typeparam name="T">The item type.</typeparam>
+public class ItemsResult<T>
+{
+    /// <summary>Gets or sets the page of items.</summary>
+    [JsonPropertyName("Items")]
+    public List<T> Items { get; set; } = new();
+
+    /// <summary>Gets or sets the total record count across all pages.</summary>
+    [JsonPropertyName("TotalRecordCount")]
+    public int TotalRecordCount { get; set; }
+}

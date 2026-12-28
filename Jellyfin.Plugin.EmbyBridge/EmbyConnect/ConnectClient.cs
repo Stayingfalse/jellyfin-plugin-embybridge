@@ -1,0 +1,256 @@
+using System;
+using System.Collections.Generic;
+using System.Globalization;
+using System.Net;
+using System.Net.Http;
+using System.Net.Http.Headers;
+using System.Text;
+using System.Text.Json;
+using System.Threading;
+using System.Threading.Tasks;
+using Jellyfin.Plugin.EmbyBridge.EmbyConnect.Models;
+using Microsoft.Extensions.Logging;
+
+namespace Jellyfin.Plugin.EmbyBridge.EmbyConnect;
+
+/// <summary>
+/// Talks to Emby Connect (sign-in, server listing) and to a target Emby server
+/// (token exchange, views). All calls run server-side, out of the browser.
+/// </summary>
+public class ConnectClient
+{
+    /// <summary>The app name reported to Emby Connect (X-Application / Client).</summary>
+    public const string AppName = "JellyfinBridge";
+
+    /// <summary>The app version reported to Emby Connect.</summary>
+    public const string AppVersion = "1.0.0";
+
+    private const string ConnectBase = "https://connect.emby.media/service";
+
+    private static readonly JsonSerializerOptions JsonOptions = new()
+    {
+        PropertyNameCaseInsensitive = true
+    };
+
+    private readonly IHttpClientFactory _httpClientFactory;
+    private readonly ILogger<ConnectClient> _logger;
+
+    /// <summary>
+    /// Initializes a new instance of the <see cref="ConnectClient"/> class.
+    /// </summary>
+    /// <param name="httpClientFactory">The HTTP client factory.</param>
+    /// <param name="logger">The logger.</param>
+    public ConnectClient(IHttpClientFactory httpClientFactory, ILogger<ConnectClient> logger)
+    {
+        _httpClientFactory = httpClientFactory;
+        _logger = logger;
+    }
+
+    /// <summary>Thrown when a Connect/server call returns a non-success status.</summary>
+    public sealed class ConnectException : Exception
+    {
+        /// <summary>Initializes a new instance of the <see cref="ConnectException"/> class.</summary>
+        /// <param name="statusCode">The HTTP status code.</param>
+        /// <param name="message">The message.</param>
+        public ConnectException(HttpStatusCode statusCode, string message)
+            : base(message) => StatusCode = statusCode;
+
+        /// <summary>Gets the HTTP status code.</summary>
+        public HttpStatusCode StatusCode { get; }
+    }
+
+    // ---------------------------------------------------------------- password
+
+    /// <summary>Authenticates against Emby Connect with username/email + password.</summary>
+    /// <param name="nameOrEmail">The Connect username or email.</param>
+    /// <param name="rawpw">The raw password.</param>
+    /// <param name="deviceId">The stable device id.</param>
+    /// <param name="cancellationToken">A cancellation token.</param>
+    /// <returns>The authentication result.</returns>
+    public async Task<ConnectAuthResult> AuthenticatePasswordAsync(
+        string nameOrEmail, string rawpw, string deviceId, CancellationToken cancellationToken)
+    {
+        using var request = new HttpRequestMessage(HttpMethod.Post, $"{ConnectBase}/user/authenticate");
+        ApplyConnectHeaders(request, deviceId);
+        var payload = JsonSerializer.Serialize(new { nameOrEmail, rawpw });
+        request.Content = new StringContent(payload, Encoding.UTF8, "application/json");
+
+        var body = await SendAsync(request, "authenticate", cancellationToken).ConfigureAwait(false);
+        return Deserialize<ConnectAuthResult>(body, "authenticate");
+    }
+
+    // --------------------------------------------------------------------- pin
+
+    /// <summary>Creates a new Connect PIN for the TV-style sign-in flow.</summary>
+    /// <param name="deviceId">The stable device id.</param>
+    /// <param name="cancellationToken">A cancellation token.</param>
+    /// <returns>The created PIN.</returns>
+    public async Task<PinResult> CreatePinAsync(string deviceId, CancellationToken cancellationToken)
+    {
+        // NOTE: PIN endpoint shapes are lightly documented. Payload uses deviceId + appName;
+        // raw responses are logged (debug) so the exact shape can be confirmed/adjusted.
+        using var request = new HttpRequestMessage(HttpMethod.Post, $"{ConnectBase}/pin");
+        ApplyConnectHeaders(request, deviceId);
+        var payload = JsonSerializer.Serialize(new { deviceId, appName = AppName });
+        request.Content = new StringContent(payload, Encoding.UTF8, "application/json");
+
+        var body = await SendAsync(request, "pin/create", cancellationToken).ConfigureAwait(false);
+        return Deserialize<PinResult>(body, "pin/create");
+    }
+
+    /// <summary>Polls the status of a Connect PIN.</summary>
+    /// <param name="deviceId">The device id bound to the PIN.</param>
+    /// <param name="pin">The PIN code.</param>
+    /// <param name="cancellationToken">A cancellation token.</param>
+    /// <returns>The PIN status.</returns>
+    public async Task<PinResult> GetPinStatusAsync(string deviceId, string pin, CancellationToken cancellationToken)
+    {
+        var url = $"{ConnectBase}/pin?deviceId={Uri.EscapeDataString(deviceId)}&pin={Uri.EscapeDataString(pin)}";
+        using var request = new HttpRequestMessage(HttpMethod.Get, url);
+        ApplyConnectHeaders(request, deviceId);
+
+        var body = await SendAsync(request, "pin/poll", cancellationToken).ConfigureAwait(false);
+        return Deserialize<PinResult>(body, "pin/poll");
+    }
+
+    /// <summary>Exchanges a confirmed PIN for a Connect user token + id.</summary>
+    /// <param name="deviceId">The device id bound to the PIN.</param>
+    /// <param name="pin">The confirmed PIN code.</param>
+    /// <param name="cancellationToken">A cancellation token.</param>
+    /// <returns>The authentication result.</returns>
+    public async Task<ConnectAuthResult> ExchangePinAsync(string deviceId, string pin, CancellationToken cancellationToken)
+    {
+        using var request = new HttpRequestMessage(HttpMethod.Post, $"{ConnectBase}/pin/exchange");
+        ApplyConnectHeaders(request, deviceId);
+        var payload = JsonSerializer.Serialize(new { deviceId, pin });
+        request.Content = new StringContent(payload, Encoding.UTF8, "application/json");
+
+        var body = await SendAsync(request, "pin/exchange", cancellationToken).ConfigureAwait(false);
+        return Deserialize<ConnectAuthResult>(body, "pin/exchange");
+    }
+
+    // ----------------------------------------------------------------- servers
+
+    /// <summary>Lists the servers linked to the Connect account.</summary>
+    /// <param name="connectUserId">The Connect user id.</param>
+    /// <param name="connectUserToken">The Connect user token.</param>
+    /// <param name="deviceId">The stable device id.</param>
+    /// <param name="cancellationToken">A cancellation token.</param>
+    /// <returns>The linked servers.</returns>
+    public async Task<IReadOnlyList<ConnectServer>> GetServersAsync(
+        string connectUserId, string connectUserToken, string deviceId, CancellationToken cancellationToken)
+    {
+        var url = $"{ConnectBase}/servers?userId={Uri.EscapeDataString(connectUserId)}";
+        using var request = new HttpRequestMessage(HttpMethod.Get, url);
+        ApplyConnectHeaders(request, deviceId);
+        request.Headers.TryAddWithoutValidation("X-Connect-UserToken", connectUserToken);
+
+        var body = await SendAsync(request, "servers", cancellationToken).ConfigureAwait(false);
+        return Deserialize<List<ConnectServer>>(body, "servers");
+    }
+
+    // ---------------------------------------------------------------- exchange
+
+    /// <summary>Exchanges a per-server Connect access key for a local server session.</summary>
+    /// <param name="serverUrl">The target server base URL (no trailing slash).</param>
+    /// <param name="connectUserId">The Connect user id.</param>
+    /// <param name="accessKey">The per-server Connect access key.</param>
+    /// <param name="deviceId">The stable device id.</param>
+    /// <param name="cancellationToken">A cancellation token.</param>
+    /// <returns>The exchange result (local user id + access token).</returns>
+    public async Task<ExchangeResult> ExchangeAsync(
+        string serverUrl, string connectUserId, string accessKey, string deviceId, CancellationToken cancellationToken)
+    {
+        var url = $"{serverUrl}/Connect/Exchange?format=json&ConnectUserId={Uri.EscapeDataString(connectUserId)}";
+        using var request = new HttpRequestMessage(HttpMethod.Get, url);
+        request.Headers.TryAddWithoutValidation("X-Emby-Token", accessKey);
+        request.Headers.TryAddWithoutValidation("X-Emby-Authorization", BuildAuthorization(deviceId, null));
+
+        var body = await SendAsync(request, "exchange", cancellationToken).ConfigureAwait(false);
+        return Deserialize<ExchangeResult>(body, "exchange");
+    }
+
+    // ------------------------------------------------------------------- views
+
+    /// <summary>Lists the target server's libraries (views) for the local user.</summary>
+    /// <param name="serverUrl">The target server base URL.</param>
+    /// <param name="localUserId">The local user id.</param>
+    /// <param name="accessToken">The local access token.</param>
+    /// <param name="deviceId">The stable device id.</param>
+    /// <param name="cancellationToken">A cancellation token.</param>
+    /// <returns>The server's views.</returns>
+    public async Task<IReadOnlyList<ServerView>> GetViewsAsync(
+        string serverUrl, string localUserId, string accessToken, string deviceId, CancellationToken cancellationToken)
+    {
+        var url = $"{serverUrl}/emby/Users/{Uri.EscapeDataString(localUserId)}/Views";
+        using var request = new HttpRequestMessage(HttpMethod.Get, url);
+        request.Headers.TryAddWithoutValidation("X-Emby-Token", accessToken);
+        request.Headers.TryAddWithoutValidation("X-Emby-Authorization", BuildAuthorization(deviceId, accessToken));
+
+        var body = await SendAsync(request, "views", cancellationToken).ConfigureAwait(false);
+        return Deserialize<ItemsResult<ServerView>>(body, "views").Items;
+    }
+
+    // ----------------------------------------------------------------- helpers
+
+    private void ApplyConnectHeaders(HttpRequestMessage request, string deviceId)
+    {
+        request.Headers.TryAddWithoutValidation("X-Application", $"{AppName}/{AppVersion}");
+        request.Headers.TryAddWithoutValidation("X-Emby-Authorization", BuildAuthorization(deviceId, null));
+        request.Headers.Accept.Add(new MediaTypeWithQualityHeaderValue("application/json"));
+    }
+
+    private static string BuildAuthorization(string deviceId, string? token)
+    {
+        var value = string.Format(
+            CultureInfo.InvariantCulture,
+            "MediaBrowser Client=\"{0}\", Device=\"Jellyfin\", DeviceId=\"{1}\", Version=\"{2}\"",
+            AppName,
+            deviceId,
+            AppVersion);
+        if (!string.IsNullOrEmpty(token))
+        {
+            value += $", Token=\"{token}\"";
+        }
+
+        return value;
+    }
+
+    private async Task<string> SendAsync(HttpRequestMessage request, string label, CancellationToken cancellationToken)
+    {
+        var client = _httpClientFactory.CreateClient();
+        using var response = await client.SendAsync(request, HttpCompletionOption.ResponseContentRead, cancellationToken)
+            .ConfigureAwait(false);
+        var body = await response.Content.ReadAsStringAsync(cancellationToken).ConfigureAwait(false);
+
+        // Raw bodies help confirm the under-documented PIN shapes. Debug level only.
+        _logger.LogDebug("EmbyConnect {Label} -> {Status}: {Body}", label, (int)response.StatusCode, body);
+
+        if (!response.IsSuccessStatusCode)
+        {
+            _logger.LogWarning("EmbyConnect {Label} failed: {Status}", label, (int)response.StatusCode);
+            throw new ConnectException(response.StatusCode, $"{label} returned {(int)response.StatusCode}");
+        }
+
+        return body;
+    }
+
+    private T Deserialize<T>(string body, string label)
+    {
+        try
+        {
+            var value = JsonSerializer.Deserialize<T>(body, JsonOptions);
+            if (value is null)
+            {
+                throw new ConnectException(HttpStatusCode.OK, $"{label} returned an empty body");
+            }
+
+            return value;
+        }
+        catch (JsonException ex)
+        {
+            _logger.LogWarning(ex, "EmbyConnect {Label} returned unparseable JSON", label);
+            throw new ConnectException(HttpStatusCode.OK, $"{label} returned unparseable JSON");
+        }
+    }
+}

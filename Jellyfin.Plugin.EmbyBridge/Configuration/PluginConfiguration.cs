@@ -1,0 +1,58 @@
+using System;
+using MediaBrowser.Model.Plugins;
+
+namespace Jellyfin.Plugin.EmbyBridge.Configuration;
+
+/// <summary>
+/// Plugin configuration. Persisted by Jellyfin as plaintext XML — do not treat
+/// the token fields as securely stored; protect the configuration file via perms.
+/// </summary>
+public class PluginConfiguration : BasePluginConfiguration
+{
+    /// <summary>Gets or sets a stable device id used across Emby Connect calls.</summary>
+    public string DeviceId { get; set; } = string.Empty;
+
+    // ---- Emby Connect account (set at sign-in) ----
+
+    /// <summary>Gets or sets the Emby Connect user id.</summary>
+    public string ConnectUserId { get; set; } = string.Empty;
+
+    /// <summary>Gets or sets the Emby Connect user token (for /service/servers).</summary>
+    public string ConnectUserToken { get; set; } = string.Empty;
+
+    // ---- Selected target server (set at server selection) ----
+
+    /// <summary>Gets or sets the selected server's system id.</summary>
+    public string ServerSystemId { get; set; } = string.Empty;
+
+    /// <summary>Gets or sets the selected server's display name.</summary>
+    public string ServerName { get; set; } = string.Empty;
+
+    /// <summary>Gets or sets the selected server's base URL (no trailing slash).</summary>
+    public string ServerUrl { get; set; } = string.Empty;
+
+    /// <summary>Gets or sets the per-server Emby Connect access key (persisted for re-exchange).</summary>
+    public string AccessKey { get; set; } = string.Empty;
+
+    // ---- Exchanged local server session (set at exchange, refreshed on 401) ----
+
+    /// <summary>Gets or sets the local user id on the target server.</summary>
+    public string LocalUserId { get; set; } = string.Empty;
+
+    /// <summary>Gets or sets the exchanged local access token (X-Emby-Token for all server calls).</summary>
+    public string AccessToken { get; set; } = string.Empty;
+
+    // ---- Sync settings (v1 step 2) ----
+
+    /// <summary>Gets or sets the remote library (view) ids selected for bridging.</summary>
+    public string[] SelectedLibraryIds { get; set; } = Array.Empty<string>();
+
+    /// <summary>Gets or sets the local directory where .strm/.nfo/artwork are written.</summary>
+    public string SyncDirectory { get; set; } = string.Empty;
+
+    /// <summary>Gets a value indicating whether a usable local server session exists.</summary>
+    public bool IsServerLinked =>
+        !string.IsNullOrEmpty(ServerUrl)
+        && !string.IsNullOrEmpty(AccessToken)
+        && !string.IsNullOrEmpty(LocalUserId);
+}
