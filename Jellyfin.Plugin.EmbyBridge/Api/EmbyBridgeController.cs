@@ -135,7 +135,7 @@ public class EmbyBridgeController : ControllerBase
                 return Ok(new { confirmed = false, expired = false });
             }
 
-            var auth = await _connect.ExchangePinAsync(deviceId, pin, cancellationToken).ConfigureAwait(false);
+            var auth = await _connect.AuthenticatePinAsync(deviceId, pin, cancellationToken).ConfigureAwait(false);
             var servers = await StoreConnectAndListServers(auth, cancellationToken).ConfigureAwait(false);
             return servers;
         }

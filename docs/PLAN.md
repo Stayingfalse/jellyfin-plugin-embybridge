@@ -109,21 +109,31 @@ build.yaml                          # plugin manifest (targetAbi)
    `X-Emby-Authorization: MediaBrowser Client="JellyfinBridge", Device="Jellyfin", DeviceId="{deviceId}", Version="1.0.0"`
    → `LocalUserId` + `AccessToken` (local, per-server, used for everything after).
 
-### PIN (primary, lightly documented — SHAPES TO VERIFY)
-Best-known shape, implemented tolerantly and logged raw for reversing:
-1. `POST https://connect.emby.media/service/pin` — create: body/params `deviceId`, app name/version
-   → `{ Pin, DeviceId, IsConfirmed, IsExpired }`.
+### PIN (primary) — shapes confirmed against the live API 2026-12
+Probed `connect.emby.media` directly (no credentials needed for create/poll):
+1. `POST https://connect.emby.media/service/pin` — create: body `{ deviceId, appName }`
+   → `{ "Id": null, "Pin": "49317", "DeviceId": "...", "IsExpired": false,
+       "IsConfirmed": false, "AccessToken": null }`. **Verified.**
 2. Show `Pin`; user confirms at `https://emby.media/pin`.
 3. Poll `GET https://connect.emby.media/service/pin?deviceId={DeviceId}&pin={Pin}`
-   → `{ IsConfirmed, IsExpired }`.
-4. When confirmed: `POST https://connect.emby.media/service/pin/exchange`
-   body/params `deviceId`, `pin` → Connect token + user id (then servers + exchange as above).
+   → same object; `AccessToken` is `"none"` until confirmed. **Verified.**
+4. When confirmed: `POST https://connect.emby.media/service/pin/authenticate`
+   body `{ deviceId, pin }` → Connect token + user id.
+   - `/service/pin/exchange` **does not exist (404)** — earlier guess, now removed.
+   - `/service/pin/authenticate` **exists** (returns 400 only when params are missing).
+
+**Remaining unknown (needs one real confirmed PIN):** the exact field the token +
+`ConnectUserId` come back under from `/pin/authenticate`. The client handles both
+shapes (`ConnectAccessToken`/`AccessToken`, `ConnectUserId`/`User.Id`) and logs the
+raw body at debug. If `/pin/authenticate` ever omits the user id, fall back to
+`GET /service/user` with the token (confirmed to exist — 401 without a valid token).
 
 ## Gotchas (track as we go)
 
-- **PIN endpoints under-documented.** Confirm exact paths/casing by capturing real
-  traffic from Emby Theater / an Emby TV app with mitmproxy/Fiddler. The pwd path is
-  the known-good reference. `ConnectClient` logs raw PIN responses to help reverse them.
+- **PIN endpoints** — create/poll shapes confirmed live (see auth flow above);
+  token path is `/pin/authenticate` (not `/pin/exchange`, which 404s). The only piece
+  left to observe is the confirmed-PIN response body; `ConnectClient` logs raw PIN
+  responses at debug so that one observation closes it.
 - **`X-Emby-Authorization` format is strict** — `MediaBrowser Client="…", Device="…",
   DeviceId="…", Version="…"`; malformed → opaque 401. Use one **persisted `DeviceId`**.
 - **`AccessKey` is per-server** (from the `/service/servers` entry), not the Connect token.

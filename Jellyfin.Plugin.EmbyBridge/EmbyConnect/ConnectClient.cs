@@ -113,20 +113,27 @@ public class ConnectClient
         return Deserialize<PinResult>(body, "pin/poll");
     }
 
-    /// <summary>Exchanges a confirmed PIN for a Connect user token + id.</summary>
+    /// <summary>
+    /// Authenticates a confirmed PIN, returning a Connect user token + id.
+    /// </summary>
+    /// <remarks>
+    /// Confirmed against the live API: <c>/service/pin/exchange</c> does not exist (404),
+    /// whereas <c>POST /service/pin/authenticate</c> does. Poll until the PIN reports
+    /// <see cref="PinResult.IsConfirmed"/>, then call this.
+    /// </remarks>
     /// <param name="deviceId">The device id bound to the PIN.</param>
     /// <param name="pin">The confirmed PIN code.</param>
     /// <param name="cancellationToken">A cancellation token.</param>
     /// <returns>The authentication result.</returns>
-    public async Task<ConnectAuthResult> ExchangePinAsync(string deviceId, string pin, CancellationToken cancellationToken)
+    public async Task<ConnectAuthResult> AuthenticatePinAsync(string deviceId, string pin, CancellationToken cancellationToken)
     {
-        using var request = new HttpRequestMessage(HttpMethod.Post, $"{ConnectBase}/pin/exchange");
+        using var request = new HttpRequestMessage(HttpMethod.Post, $"{ConnectBase}/pin/authenticate");
         ApplyConnectHeaders(request, deviceId);
         var payload = JsonSerializer.Serialize(new { deviceId, pin });
         request.Content = new StringContent(payload, Encoding.UTF8, "application/json");
 
-        var body = await SendAsync(request, "pin/exchange", cancellationToken).ConfigureAwait(false);
-        return Deserialize<ConnectAuthResult>(body, "pin/exchange");
+        var body = await SendAsync(request, "pin/authenticate", cancellationToken).ConfigureAwait(false);
+        return Deserialize<ConnectAuthResult>(body, "pin/authenticate");
     }
 
     // ----------------------------------------------------------------- servers

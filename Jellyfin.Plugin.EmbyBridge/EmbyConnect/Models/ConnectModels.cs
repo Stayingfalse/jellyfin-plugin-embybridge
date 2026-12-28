@@ -131,6 +131,15 @@ public class PinResult
     /// <summary>Gets or sets a value indicating whether the PIN has expired.</summary>
     [JsonPropertyName("IsExpired")]
     public bool IsExpired { get; set; }
+
+    /// <summary>
+    /// Gets or sets the token the poll response carries once confirmed. Observed as
+    /// <c>null</c> on create and the string <c>"none"</c> while unconfirmed; a real
+    /// token is expected once <see cref="IsConfirmed"/> is true. Primary token
+    /// retrieval is via <c>/service/pin/authenticate</c>; this is a fallback/signal.
+    /// </summary>
+    [JsonPropertyName("AccessToken")]
+    public string? AccessToken { get; set; }
 }
 
 /// <summary>A library/view on the target server (from Users/{id}/Views).</summary>
