@@ -76,6 +76,14 @@
                 <div class="inputContainer">
                     <input is="emby-input" type="text" id="ebStreamBase" label="Stream base URL (this Jellyfin's reachable address; blank = http://localhost:8096)" />
                 </div>
+                <label style="display:block;margin:.75em 0;">
+                    <input type="checkbox" is="emby-checkbox" id="ebDetails" />
+                    <span>Start faster: get file details and subtitles from Emby instead of inspecting each video</span>
+                </label>
+                <label style="display:block;margin:.75em 0;">
+                    <input type="checkbox" is="emby-checkbox" id="ebAudio" />
+                    <span>Prefer sound most devices can play (AAC or Dolby Digital over DTS or TrueHD, same language)</span>
+                </label>
                 <button is="emby-button" type="button" id="ebSaveLibs" class="raised button-submit block">
                     <span>Save</span>
                 </button>
@@ -143,6 +151,8 @@
                 if (s.serverLinked) {
                     if (s.syncDirectory) { $('#ebSyncDir').value = s.syncDirectory; }
                     if (s.streamBaseUrl) { $('#ebStreamBase').value = s.streamBaseUrl; }
+                    $('#ebDetails').checked = s.useEmbyFileDetails;
+                    $('#ebAudio').checked = s.preferCompatibleAudio;
                     loadLibraries();
                 }
             }
@@ -261,7 +271,8 @@
                 clearError();
                 var ids = Array.prototype.slice.call(page.querySelectorAll('.ebLib:checked')).map(function (c) { return c.value; });
                 Dashboard.showLoadingMsg();
-                api('POST', 'Libraries', { LibraryIds: ids, SyncDirectory: $('#ebSyncDir').value, StreamBaseUrl: $('#ebStreamBase').value }).then(function () {
+                api('POST', 'Libraries', { LibraryIds: ids, SyncDirectory: $('#ebSyncDir').value, StreamBaseUrl: $('#ebStreamBase').value,
+                    UseEmbyFileDetails: $('#ebDetails').checked, PreferCompatibleAudio: $('#ebAudio').checked }).then(function () {
                     Dashboard.hideLoadingMsg();
                     Dashboard.alert('Saved.');
                 }).catch(function (e) {

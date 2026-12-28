@@ -7,6 +7,7 @@ using System.Net.Http;
 using System.Net.Http.Headers;
 using System.Text;
 using System.Text.Json;
+using System.Text.Json.Serialization;
 using System.Threading;
 using System.Threading.Tasks;
 using Jellyfin.Plugin.EmbyBridge.EmbyConnect.Models;
@@ -30,7 +31,8 @@ public class ConnectClient
 
     private static readonly JsonSerializerOptions JsonOptions = new()
     {
-        PropertyNameCaseInsensitive = true
+        PropertyNameCaseInsensitive = true,
+        NumberHandling = JsonNumberHandling.AllowReadingFromString
     };
 
     private readonly IHttpClientFactory _httpClientFactory;
@@ -236,7 +238,27 @@ public class ConnectClient
         return Deserialize<ItemsResult<T>>(body, "items");
     }
 
-    /// <summary>Downloads an image to a file. Returns false (no throw) when there is none.</summary>
+    /// <summary>Fetches one item with the details of its file(s).</summary>
+    /// <param name="serverUrl">The target server base URL.</param>
+    /// <param name="localUserId">The local user id.</param>
+    /// <param name="accessToken">The local access token.</param>
+    /// <param name="itemId">The item id.</param>
+    /// <param name="deviceId">The stable device id.</param>
+    /// <param name="cancellationToken">A cancellation token.</param>
+    /// <returns>The item.</returns>
+    public async Task<PlayableItem> GetPlayableItemAsync(
+        string serverUrl, string localUserId, string accessToken, string itemId, string deviceId, CancellationToken cancellationToken)
+    {
+        var url = $"{serverUrl}/emby/Users/{Uri.EscapeDataString(localUserId)}/Items/{Uri.EscapeDataString(itemId)}?Fields=MediaSources";
+        using var request = new HttpRequestMessage(HttpMethod.Get, url);
+        request.Headers.TryAddWithoutValidation("X-Emby-Token", accessToken);
+        request.Headers.TryAddWithoutValidation("X-Emby-Authorization", BuildAuthorization(deviceId, accessToken));
+
+        var body = await SendAsync(request, "item", cancellationToken).ConfigureAwait(false);
+        return Deserialize<PlayableItem>(body, "item");
+    }
+
+    /// <summary>Downloads an image or subtitle to a file. Returns false (no throw) when there is none.</summary>
     /// <param name="absoluteUrl">The full image URL on the target server.</param>
     /// <param name="accessToken">The local access token.</param>
     /// <param name="deviceId">The stable device id.</param>
@@ -260,7 +282,7 @@ public class ConnectClient
 
         if (!response.IsSuccessStatusCode)
         {
-            throw new ConnectException(response.StatusCode, $"image returned {(int)response.StatusCode}");
+            throw new ConnectException(response.StatusCode, $"download returned {(int)response.StatusCode}");
         }
 
         // Written under another name first, so a cut-off download is not taken for the image.

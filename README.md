@@ -68,6 +68,22 @@ Series and episode details come from Emby too, so both libraries can have intern
 providers switched off, which keeps scans of large libraries fast. Leave chapter image and
 trickplay extraction off: they would read every video from Emby.
 
+### Starting quickly
+
+Jellyfin inspects a `.strm` video over the network every time it is played. For bridged
+titles the plugin supplies the file details from Emby instead, with one small request.
+Titles whose details are incomplete or ambiguous (Dolby Vision, several versions, gaps in
+the stream list) are still inspected.
+
+- **Subtitles:** text subtitles come from Emby as separate files, so Jellyfin does not have
+  to read the whole video first. Picture-based ones (PGS, VobSub) still need that.
+- **Converting:** Jellyfin reads the video through its own internal address rather than the
+  public one, when the server answers on `127.0.0.1`.
+- **Sound:** an AAC or Dolby Digital track is preferred over a DTS or TrueHD one in the same
+  language. A track picked in the player always wins.
+
+The file details and sound preference can be switched off on the plugin's page.
+
 ### Stream links
 
 Each `.strm` link carries a signature, so an item cannot be streamed by guessing its id.

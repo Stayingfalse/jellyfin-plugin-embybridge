@@ -12,6 +12,9 @@ namespace Jellyfin.Plugin.EmbyBridge;
 /// </summary>
 public static class StreamLink
 {
+    /// <summary>The path all links share.</summary>
+    public const string RoutePrefix = "/EmbyBridge/Stream/";
+
     private static readonly object SecretLock = new();
 
     /// <summary>Builds the signed link for an item.</summary>
@@ -19,7 +22,29 @@ public static class StreamLink
     /// <param name="itemId">The remote Emby item id.</param>
     /// <returns>The link.</returns>
     public static string Build(string baseUrl, string itemId)
-        => $"{baseUrl}/EmbyBridge/Stream/{Uri.EscapeDataString(itemId)}?sig={Sign(EnsureSecret(), itemId)}";
+        => $"{baseUrl}{RoutePrefix}{Uri.EscapeDataString(itemId)}?sig={Sign(EnsureSecret(), itemId)}";
+
+    /// <summary>Reads the item id from one of this plugin's links.</summary>
+    /// <param name="link">A link, such as the content of a .strm file.</param>
+    /// <returns>The Emby item id, or null when the link is not a validly signed one.</returns>
+    public static string? TryGetItemId(string? link)
+    {
+        var start = link?.IndexOf(RoutePrefix, StringComparison.Ordinal) ?? -1;
+        if (start < 0)
+        {
+            return null;
+        }
+
+        var rest = link![(start + RoutePrefix.Length)..].Trim();
+        var query = rest.IndexOf("?sig=", StringComparison.Ordinal);
+        if (query <= 0)
+        {
+            return null;
+        }
+
+        var itemId = Uri.UnescapeDataString(rest[..query]);
+        return IsValid(itemId, rest[(query + 5)..]) ? itemId : null;
+    }
 
     /// <summary>Checks a link's signature.</summary>
     /// <param name="itemId">The requested item id.</param>

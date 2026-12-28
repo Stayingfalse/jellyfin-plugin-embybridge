@@ -105,6 +105,7 @@ Jellyfin.Plugin.EmbyBridge/
 ├── EmbyConnect/
 │   ├── ConnectClient.cs            # auth (pwd + pin), servers, exchange
 │   └── Models/                     # Connect* / Exchange* / Pin* DTOs
+├── Playback/                       # file details + subtitles from Emby, sound track choice
 ├── Api/
 │   └── EmbyBridgeController.cs      # config-page actions (+ Stream relay, later)
 └── ScheduledTasks/
@@ -200,13 +201,20 @@ Full v1 pipeline validated live 2026-12 (same account):
 - **Relay streaming:** `HttpCompletionOption.ResponseHeadersRead` + copy to `Response.Body`;
   forward `Range`, copy `206`/`Content-Range`/`Content-Length`/`Accept-Ranges`/`Content-Type`.
 
+- **Playback wrappers (1.3):** `PluginServiceRegistrator` replaces Jellyfin's `IMediaSourceManager`
+  and `ISubtitleEncoder` with wrappers around the originals. A Jellyfin update that changes either
+  interface needs a rebuild. They act only on items whose `.strm` holds a validly signed link.
+- **Stream positions matter:** ffmpeg selects streams by position, so Emby's list is used only when
+  it is gapless and there is a single version. Otherwise Jellyfin inspects the file (`StreamMapper`).
+
 ## v2 roadmap (still playback-only)
 - Richer metadata/artwork edge cases; items lacking ProviderIds; optional per-episode
   `.nfo`/thumbnails for smaller TV libraries.
 - **Stale `.strm` cleanup / delta sync** when titles/episodes disappear from Emby.
 - Hardened auth: auto re-exchange, clear "reconnect" state on config page, backoff.
 - Multi-server selection + per-server libraries.
-- Playback polish: subtitle/audio stream passthrough, direct-play profile tuning.
+- Fetch only what changed since the last sync, with a weekly full pass.
+- Picture-based subtitles (PGS) without reading the whole video.
 - Installable plugin repo (zipped package + manifest served from a URL).
 
 ## Build & deploy handoff

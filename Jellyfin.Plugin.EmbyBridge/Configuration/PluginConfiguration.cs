@@ -63,6 +63,20 @@ public class PluginConfiguration : BasePluginConfiguration
     /// </summary>
     public string StreamSecret { get; set; } = string.Empty;
 
+    // ---- Playback settings ----
+
+    /// <summary>
+    /// Gets or sets a value indicating whether file details and subtitles come from Emby. When
+    /// off, Jellyfin inspects each video over the network before playing it.
+    /// </summary>
+    public bool UseEmbyFileDetails { get; set; } = true;
+
+    /// <summary>
+    /// Gets or sets a value indicating whether an AAC or Dolby Digital track is preferred over
+    /// a DTS or TrueHD one in the same language.
+    /// </summary>
+    public bool PreferCompatibleAudio { get; set; } = true;
+
     /// <summary>Gets a value indicating whether a usable local server session exists.</summary>
     public bool IsServerLinked =>
         !string.IsNullOrEmpty(ServerUrl)

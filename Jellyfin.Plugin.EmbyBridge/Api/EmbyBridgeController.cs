@@ -75,7 +75,9 @@ public class EmbyBridgeController : ControllerBase
             serverUrl = c.ServerUrl,
             syncDirectory = c.SyncDirectory,
             streamBaseUrl = c.StreamBaseUrl,
-            selectedLibraryIds = c.SelectedLibraryIds
+            selectedLibraryIds = c.SelectedLibraryIds,
+            useEmbyFileDetails = c.UseEmbyFileDetails,
+            preferCompatibleAudio = c.PreferCompatibleAudio
         });
     }
 
@@ -291,6 +293,8 @@ public class EmbyBridgeController : ControllerBase
         c.SelectedLibraryIds = request.LibraryIds ?? Array.Empty<string>();
         c.SyncDirectory = request.SyncDirectory?.Trim() ?? string.Empty;
         c.StreamBaseUrl = request.StreamBaseUrl?.Trim().TrimEnd('/') ?? string.Empty;
+        c.UseEmbyFileDetails = request.UseEmbyFileDetails ?? c.UseEmbyFileDetails;
+        c.PreferCompatibleAudio = request.PreferCompatibleAudio ?? c.PreferCompatibleAudio;
         Save();
         return Ok(new { saved = true });
     }
@@ -498,5 +502,11 @@ public class EmbyBridgeController : ControllerBase
 
         /// <summary>Gets or sets the base URL the .strm files point at.</summary>
         public string? StreamBaseUrl { get; set; }
+
+        /// <summary>Gets or sets whether file details and subtitles come from Emby (null keeps the setting).</summary>
+        public bool? UseEmbyFileDetails { get; set; }
+
+        /// <summary>Gets or sets whether widely playable sound tracks are preferred (null keeps the setting).</summary>
+        public bool? PreferCompatibleAudio { get; set; }
     }
 }
