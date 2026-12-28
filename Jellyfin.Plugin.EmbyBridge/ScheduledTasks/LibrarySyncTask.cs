@@ -20,24 +20,34 @@ namespace Jellyfin.Plugin.EmbyBridge.ScheduledTasks;
 /// Movies: folder-per-movie (.strm + movie.nfo + artwork). TV: series folders with a
 /// tvshow.nfo (provider ids) and SxxEyy .strm files per episode — lean, no per-episode
 /// .nfo or artwork (Jellyfin scrapes episode detail from the ids). Incremental and
-/// paced. No media is downloaded.
+/// paced. No media is downloaded. Movies and TV go to separate subfolders, because a
+/// Jellyfin library only recognises one of the two.
 /// </summary>
 public class LibrarySyncTask : IScheduledTask
 {
+    /// <summary>The subfolder of the sync directory that holds movies.</summary>
+    public const string MoviesFolder = "Movies";
+
+    /// <summary>The subfolder of the sync directory that holds TV series.</summary>
+    public const string ShowsFolder = "Shows";
+
     private const int PageSize = 200;
     private const int PageDelayMs = 150; // gentle pacing between pages
 
     private readonly ConnectClient _connect;
+    private readonly EmbySession _session;
     private readonly ILogger<LibrarySyncTask> _logger;
 
     /// <summary>
     /// Initializes a new instance of the <see cref="LibrarySyncTask"/> class.
     /// </summary>
     /// <param name="connect">The Emby Connect client.</param>
+    /// <param name="session">Renews the Emby session when its token is rejected.</param>
     /// <param name="logger">The logger.</param>
-    public LibrarySyncTask(ConnectClient connect, ILogger<LibrarySyncTask> logger)
+    public LibrarySyncTask(ConnectClient connect, EmbySession session, ILogger<LibrarySyncTask> logger)
     {
         _connect = connect;
+        _session = session;
         _logger = logger;
     }
 
@@ -120,6 +130,10 @@ public class LibrarySyncTask : IScheduledTask
         long processed = 0;
         int written = 0, skipped = 0;
 
+        // Links written by this run. Two remote items can map to one file name; the first
+        // keeps it, otherwise they would overwrite each other on every sync.
+        var claimed = new HashSet<string>(StringComparer.Ordinal);
+
         void Bump(bool didWrite)
         {
             processed++;
@@ -140,11 +154,11 @@ public class LibrarySyncTask : IScheduledTask
             cancellationToken.ThrowIfCancellationRequested();
             if (IsTv(typeById, lib))
             {
-                await SyncTvLibraryAsync(c, baseUrl, lib, Bump, cancellationToken).ConfigureAwait(false);
+                await SyncTvLibraryAsync(c, baseUrl, lib, claimed, Bump, cancellationToken).ConfigureAwait(false);
             }
             else
             {
-                await SyncMovieLibraryAsync(c, baseUrl, lib, Bump, cancellationToken).ConfigureAwait(false);
+                await SyncMovieLibraryAsync(c, baseUrl, lib, claimed, Bump, cancellationToken).ConfigureAwait(false);
             }
         }
 
@@ -160,7 +174,7 @@ public class LibrarySyncTask : IScheduledTask
     // ------------------------------------------------------------------- movies
 
     private async Task SyncMovieLibraryAsync(
-        PluginConfiguration c, string baseUrl, string lib, Action<bool> bump, CancellationToken ct)
+        PluginConfiguration c, string baseUrl, string lib, HashSet<string> claimed, Action<bool> bump, CancellationToken ct)
     {
         var startIndex = 0;
         while (true)
@@ -180,7 +194,7 @@ public class LibrarySyncTask : IScheduledTask
                 var didWrite = false;
                 try
                 {
-                    didWrite = await WriteMovieAsync(c, baseUrl, movie, ct).ConfigureAwait(false);
+                    didWrite = await WriteMovieAsync(c, baseUrl, movie, claimed, ct).ConfigureAwait(false);
                 }
                 catch (Exception ex) when (ex is not OperationCanceledException)
                 {
@@ -201,7 +215,7 @@ public class LibrarySyncTask : IScheduledTask
     }
 
     private async Task<bool> WriteMovieAsync(
-        PluginConfiguration c, string baseUrl, MovieItem movie, CancellationToken ct)
+        PluginConfiguration c, string baseUrl, MovieItem movie, HashSet<string> claimed, CancellationToken ct)
     {
         if (string.IsNullOrEmpty(movie.Id) || string.IsNullOrWhiteSpace(movie.Name))
         {
@@ -211,18 +225,17 @@ public class LibrarySyncTask : IScheduledTask
         var folderName = movie.ProductionYear is > 0
             ? Sanitize($"{movie.Name} ({movie.ProductionYear})")
             : Sanitize(movie.Name!);
-        var dir = Path.Combine(c.SyncDirectory, folderName);
-        if (Directory.Exists(dir))
+        var dir = Path.Combine(c.SyncDirectory, MoviesFolder, folderName);
+        var nfoPath = Path.Combine(dir, "movie.nfo");
+        var linkWritten = await WriteLinkAsync(
+            Path.Combine(dir, folderName + ".strm"), baseUrl, movie.Id!, claimed, ct).ConfigureAwait(false);
+        if (File.Exists(nfoPath))
         {
-            return false; // incremental
+            return linkWritten; // incremental: metadata and artwork are only written once
         }
 
-        Directory.CreateDirectory(dir);
         await File.WriteAllTextAsync(
-            Path.Combine(dir, folderName + ".strm"),
-            $"{baseUrl}/EmbyBridge/Stream/{movie.Id}", ct).ConfigureAwait(false);
-        await File.WriteAllTextAsync(
-            Path.Combine(dir, "movie.nfo"), BuildMovieNfo(movie), ct).ConfigureAwait(false);
+            nfoPath, BuildMovieNfo(movie), ct).ConfigureAwait(false);
 
         if (movie.ImageTags.ContainsKey("Primary"))
         {
@@ -244,7 +257,7 @@ public class LibrarySyncTask : IScheduledTask
     // ----------------------------------------------------------------------- tv
 
     private async Task SyncTvLibraryAsync(
-        PluginConfiguration c, string baseUrl, string lib, Action<bool> bump, CancellationToken ct)
+        PluginConfiguration c, string baseUrl, string lib, HashSet<string> claimed, Action<bool> bump, CancellationToken ct)
     {
         // Pass 1: series -> folder name map + tvshow.nfo (lean: ids only, Jellyfin scrapes the rest).
         var seriesFolders = new Dictionary<string, string>(StringComparer.Ordinal);
@@ -300,7 +313,7 @@ public class LibrarySyncTask : IScheduledTask
                 var didWrite = false;
                 try
                 {
-                    didWrite = await WriteEpisodeAsync(c, baseUrl, episode, seriesFolders, ct).ConfigureAwait(false);
+                    didWrite = await WriteEpisodeAsync(c, baseUrl, episode, seriesFolders, claimed, ct).ConfigureAwait(false);
                 }
                 catch (Exception ex) when (ex is not OperationCanceledException)
                 {
@@ -332,7 +345,7 @@ public class LibrarySyncTask : IScheduledTask
             : Sanitize(series.Name!);
         seriesFolders[series.Id!] = folderName;
 
-        var dir = Path.Combine(c.SyncDirectory, folderName);
+        var dir = Path.Combine(c.SyncDirectory, ShowsFolder, folderName);
         var nfoPath = Path.Combine(dir, "tvshow.nfo");
         if (File.Exists(nfoPath))
         {
@@ -346,7 +359,7 @@ public class LibrarySyncTask : IScheduledTask
 
     private async Task<bool> WriteEpisodeAsync(
         PluginConfiguration c, string baseUrl, EpisodeItem episode,
-        IReadOnlyDictionary<string, string> seriesFolders, CancellationToken ct)
+        IReadOnlyDictionary<string, string> seriesFolders, HashSet<string> claimed, CancellationToken ct)
     {
         if (string.IsNullOrEmpty(episode.Id) || episode.IndexNumber is null)
         {
@@ -370,16 +383,33 @@ public class LibrarySyncTask : IScheduledTask
         }
 
         var season = episode.ParentIndexNumber ?? 1;
-        var seasonDir = Path.Combine(c.SyncDirectory, folderName!, $"Season {season:D2}");
+        var seasonDir = Path.Combine(c.SyncDirectory, ShowsFolder, folderName!, $"Season {season:D2}");
         var strmName = $"{folderName} S{season:D2}E{episode.IndexNumber.Value:D2}.strm";
-        var strmPath = Path.Combine(seasonDir, strmName);
-        if (File.Exists(strmPath))
+        return await WriteLinkAsync(
+            Path.Combine(seasonDir, strmName), baseUrl, episode.Id!, claimed, ct).ConfigureAwait(false);
+    }
+
+    /// <summary>
+    /// Writes a .strm file unless it already holds the right link. An outdated link (other
+    /// base URL, or signed with an earlier secret) is replaced.
+    /// </summary>
+    private static async Task<bool> WriteLinkAsync(
+        string path, string baseUrl, string itemId, HashSet<string> claimed, CancellationToken ct)
+    {
+        if (!claimed.Add(path))
         {
-            return false; // incremental
+            return false;
         }
 
-        Directory.CreateDirectory(seasonDir);
-        await File.WriteAllTextAsync(strmPath, $"{baseUrl}/EmbyBridge/Stream/{episode.Id}", ct).ConfigureAwait(false);
+        var link = StreamLink.Build(baseUrl, itemId);
+        if (File.Exists(path)
+            && string.Equals(await File.ReadAllTextAsync(path, ct).ConfigureAwait(false), link, StringComparison.Ordinal))
+        {
+            return false;
+        }
+
+        Directory.CreateDirectory(Path.GetDirectoryName(path)!);
+        await File.WriteAllTextAsync(path, link, ct).ConfigureAwait(false);
         return true;
     }
 
@@ -389,6 +419,7 @@ public class LibrarySyncTask : IScheduledTask
         PluginConfiguration c, string lib, string includeTypes, string fields,
         int startIndex, int limit, CancellationToken ct)
     {
+        var token = c.AccessToken;
         try
         {
             return await _connect.GetItemsPageAsync<T>(
@@ -397,7 +428,7 @@ public class LibrarySyncTask : IScheduledTask
         }
         catch (ConnectClient.ConnectException ex) when (ex.StatusCode == HttpStatusCode.Unauthorized)
         {
-            await ReExchangeAsync(c, ct).ConfigureAwait(false);
+            await _session.RenewAsync(token, ct).ConfigureAwait(false);
             return await _connect.GetItemsPageAsync<T>(
                 c.ServerUrl, c.LocalUserId, c.AccessToken, lib, includeTypes, fields, startIndex, limit, c.DeviceId, ct)
                 .ConfigureAwait(false);
@@ -406,6 +437,7 @@ public class LibrarySyncTask : IScheduledTask
 
     private async Task<IReadOnlyList<ServerView>> GetViewsWithReauth(PluginConfiguration c, CancellationToken ct)
     {
+        var token = c.AccessToken;
         try
         {
             return await _connect.GetViewsAsync(c.ServerUrl, c.LocalUserId, c.AccessToken, c.DeviceId, ct)
@@ -413,7 +445,7 @@ public class LibrarySyncTask : IScheduledTask
         }
         catch (ConnectClient.ConnectException ex) when (ex.StatusCode == HttpStatusCode.Unauthorized)
         {
-            await ReExchangeAsync(c, ct).ConfigureAwait(false);
+            await _session.RenewAsync(token, ct).ConfigureAwait(false);
             return await _connect.GetViewsAsync(c.ServerUrl, c.LocalUserId, c.AccessToken, c.DeviceId, ct)
                 .ConfigureAwait(false);
         }
@@ -423,18 +455,6 @@ public class LibrarySyncTask : IScheduledTask
     {
         var page = await FetchPageWithReauth<CountProbe>(c, lib, includeTypes, string.Empty, 0, 0, ct).ConfigureAwait(false);
         return page.TotalRecordCount;
-    }
-
-    private async Task ReExchangeAsync(PluginConfiguration c, CancellationToken ct)
-    {
-        _logger.LogInformation("Emby Bridge: local token rejected (401); re-exchanging access key.");
-        var exr = await _connect.ExchangeAsync(c.ServerUrl, c.ConnectUserId, c.AccessKey, c.DeviceId, ct).ConfigureAwait(false);
-        if (!string.IsNullOrEmpty(exr.AccessToken) && !string.IsNullOrEmpty(exr.LocalUserId))
-        {
-            c.AccessToken = exr.AccessToken!;
-            c.LocalUserId = exr.LocalUserId!;
-            Plugin.Instance!.SaveConfiguration();
-        }
     }
 
     // ------------------------------------------------------------------- nfo

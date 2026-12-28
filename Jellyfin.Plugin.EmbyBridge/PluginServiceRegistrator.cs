@@ -18,5 +18,8 @@ public class PluginServiceRegistrator : IPluginServiceRegistrator
         // Transient + stateless: safe to inject into the per-request controller and
         // into the singleton scheduled task alike (no captive-scope problem).
         serviceCollection.AddTransient<ConnectClient>();
+
+        // Singleton: its lock is what keeps token renewals to one at a time.
+        serviceCollection.AddSingleton<EmbySession>();
     }
 }

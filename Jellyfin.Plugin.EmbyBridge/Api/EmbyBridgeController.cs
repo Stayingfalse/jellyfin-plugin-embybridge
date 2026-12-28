@@ -1,11 +1,14 @@
 using System;
+using System.Collections.Generic;
 using System.Linq;
+using System.Net;
 using System.Net.Http;
 using System.Net.Mime;
 using System.Threading;
 using System.Threading.Tasks;
 using Jellyfin.Plugin.EmbyBridge.Configuration;
 using Jellyfin.Plugin.EmbyBridge.EmbyConnect;
+using Jellyfin.Plugin.EmbyBridge.EmbyConnect.Models;
 using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Http;
 using Microsoft.AspNetCore.Mvc;
@@ -25,6 +28,7 @@ namespace Jellyfin.Plugin.EmbyBridge.Api;
 public class EmbyBridgeController : ControllerBase
 {
     private readonly ConnectClient _connect;
+    private readonly EmbySession _session;
     private readonly IHttpClientFactory _httpClientFactory;
     private readonly ILogger<EmbyBridgeController> _logger;
 
@@ -32,12 +36,17 @@ public class EmbyBridgeController : ControllerBase
     /// Initializes a new instance of the <see cref="EmbyBridgeController"/> class.
     /// </summary>
     /// <param name="connect">The Emby Connect client.</param>
+    /// <param name="session">Renews the Emby session when its token is rejected.</param>
     /// <param name="httpClientFactory">The HTTP client factory (for the stream relay).</param>
     /// <param name="logger">The logger.</param>
     public EmbyBridgeController(
-        ConnectClient connect, IHttpClientFactory httpClientFactory, ILogger<EmbyBridgeController> logger)
+        ConnectClient connect,
+        EmbySession session,
+        IHttpClientFactory httpClientFactory,
+        ILogger<EmbyBridgeController> logger)
     {
         _connect = connect;
+        _session = session;
         _httpClientFactory = httpClientFactory;
         _logger = logger;
     }
@@ -234,8 +243,21 @@ public class EmbyBridgeController : ControllerBase
 
         try
         {
-            var views = await _connect.GetViewsAsync(
-                c.ServerUrl, c.LocalUserId, c.AccessToken, EnsureDeviceId(), cancellationToken).ConfigureAwait(false);
+            var deviceId = EnsureDeviceId();
+            var token = c.AccessToken;
+            IReadOnlyList<ServerView> views;
+            try
+            {
+                views = await _connect.GetViewsAsync(
+                    c.ServerUrl, c.LocalUserId, token, deviceId, cancellationToken).ConfigureAwait(false);
+            }
+            catch (ConnectClient.ConnectException ex) when (ex.StatusCode == HttpStatusCode.Unauthorized)
+            {
+                await _session.RenewAsync(token, cancellationToken).ConfigureAwait(false);
+                views = await _connect.GetViewsAsync(
+                    c.ServerUrl, c.LocalUserId, c.AccessToken, deviceId, cancellationToken).ConfigureAwait(false);
+            }
+
             return Ok(new
             {
                 libraries = views.Select(v => new { id = v.Id, name = v.Name, type = v.CollectionType }),
@@ -244,7 +266,7 @@ public class EmbyBridgeController : ControllerBase
         }
         catch (ConnectClient.ConnectException ex)
         {
-            // 401 here most likely means the exchanged token expired — re-exchange handled in a later step.
+            // Still 401 after a renewal: the access key itself is no longer accepted.
             _logger.LogWarning(ex, "Listing libraries failed");
             return StatusCode(502, new { error = $"Could not list libraries ({(int)ex.StatusCode}).", needsReauth = (int)ex.StatusCode == 401 });
         }
@@ -286,6 +308,7 @@ public class EmbyBridgeController : ControllerBase
         c.LocalUserId = string.Empty;
         c.AccessToken = string.Empty;
         c.SelectedLibraryIds = Array.Empty<string>();
+        c.StreamSecret = string.Empty;
         Save();
         return Ok(new { signedOut = true });
     }
@@ -295,16 +318,23 @@ public class EmbyBridgeController : ControllerBase
     /// <summary>
     /// Playback relay: proxies the remote Emby original stream on demand, forwarding
     /// Range so seeking works. Anonymous because Jellyfin's player/ffmpeg fetches the
-    /// .strm URL directly; access is gated by the stored Emby token, and the route
-    /// should be bound to localhost / a trusted network in production.
+    /// .strm URL directly; the link's signature is what grants access (see
+    /// <see cref="StreamLink"/>). An expired Emby token is renewed and the request retried once.
     /// </summary>
     /// <param name="itemId">The remote Emby item id.</param>
+    /// <param name="sig">The link's signature.</param>
     /// <param name="cancellationToken">A cancellation token.</param>
     /// <returns>A task that completes when the response has been streamed.</returns>
     [AllowAnonymous]
     [HttpGet("Stream/{itemId}")]
-    public async Task Stream(string itemId, CancellationToken cancellationToken)
+    public async Task Stream(string itemId, [FromQuery] string? sig, CancellationToken cancellationToken)
     {
+        if (!StreamLink.IsValid(itemId, sig))
+        {
+            Response.StatusCode = StatusCodes.Status403Forbidden;
+            return;
+        }
+
         var c = Config;
         if (!c.IsServerLinked)
         {
@@ -312,19 +342,49 @@ public class EmbyBridgeController : ControllerBase
             return;
         }
 
-        var target = $"{c.ServerUrl}/emby/Videos/{Uri.EscapeDataString(itemId)}/stream?Static=true";
-        using var upstreamRequest = new HttpRequestMessage(HttpMethod.Get, target);
-        upstreamRequest.Headers.TryAddWithoutValidation("X-Emby-Token", c.AccessToken);
-        if (Request.Headers.TryGetValue("Range", out var range) && !string.IsNullOrEmpty(range))
+        HttpResponseMessage upstream;
+        try
         {
-            upstreamRequest.Headers.TryAddWithoutValidation("Range", range.ToString());
+            var token = c.AccessToken;
+            upstream = await OpenUpstreamAsync(c, itemId, token, cancellationToken).ConfigureAwait(false);
+            if (upstream.StatusCode == HttpStatusCode.Unauthorized)
+            {
+                upstream.Dispose();
+                await _session.RenewAsync(token, cancellationToken).ConfigureAwait(false);
+                upstream = await OpenUpstreamAsync(c, itemId, c.AccessToken, cancellationToken).ConfigureAwait(false);
+            }
+        }
+        catch (Exception ex) when (ex is ConnectClient.ConnectException or HttpRequestException)
+        {
+            _logger.LogWarning(ex, "Emby Bridge: could not open the stream for item {ItemId}", itemId);
+            Response.StatusCode = StatusCodes.Status502BadGateway;
+            return;
         }
 
-        var client = _httpClientFactory.CreateClient();
-        using var upstream = await client
-            .SendAsync(upstreamRequest, HttpCompletionOption.ResponseHeadersRead, cancellationToken)
-            .ConfigureAwait(false);
+        using (upstream)
+        {
+            await RelayAsync(upstream, cancellationToken).ConfigureAwait(false);
+        }
+    }
 
+    private async Task<HttpResponseMessage> OpenUpstreamAsync(
+        PluginConfiguration c, string itemId, string token, CancellationToken cancellationToken)
+    {
+        var target = $"{c.ServerUrl}/emby/Videos/{Uri.EscapeDataString(itemId)}/stream?Static=true";
+        using var request = new HttpRequestMessage(HttpMethod.Get, target);
+        request.Headers.TryAddWithoutValidation("X-Emby-Token", token);
+        if (Request.Headers.TryGetValue("Range", out var range) && !string.IsNullOrEmpty(range))
+        {
+            request.Headers.TryAddWithoutValidation("Range", range.ToString());
+        }
+
+        return await _httpClientFactory.CreateClient()
+            .SendAsync(request, HttpCompletionOption.ResponseHeadersRead, cancellationToken)
+            .ConfigureAwait(false);
+    }
+
+    private async Task RelayAsync(HttpResponseMessage upstream, CancellationToken cancellationToken)
+    {
         Response.StatusCode = (int)upstream.StatusCode;
         if (upstream.Content.Headers.ContentType is not null)
         {
@@ -363,7 +423,7 @@ public class EmbyBridgeController : ControllerBase
     // ------------------------------------------------------------------ shared
 
     private async Task<ActionResult<object>> StoreConnectAndListServers(
-        EmbyConnect.Models.ConnectAuthResult auth, CancellationToken cancellationToken)
+        ConnectAuthResult auth, CancellationToken cancellationToken)
     {
         var token = auth.ResolveToken();
         var userId = auth.ResolveUserId();

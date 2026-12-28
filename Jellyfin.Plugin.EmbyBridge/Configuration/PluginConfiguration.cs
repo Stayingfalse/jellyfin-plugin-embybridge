@@ -57,6 +57,12 @@ public class PluginConfiguration : BasePluginConfiguration
     /// </summary>
     public string StreamBaseUrl { get; set; } = string.Empty;
 
+    /// <summary>
+    /// Gets or sets the secret that signs the relay links in the .strm files. Created by
+    /// the first sync and cleared on sign-out, which makes all existing links stop working.
+    /// </summary>
+    public string StreamSecret { get; set; } = string.Empty;
+
     /// <summary>Gets a value indicating whether a usable local server session exists.</summary>
     public bool IsServerLinked =>
         !string.IsNullOrEmpty(ServerUrl)

@@ -187,8 +187,8 @@ Full v1 pipeline validated live 2026-12 (same account):
   not from the config page's browser JS.
 - **Jellyfin ABI / framework:** target `net10.0`, `Jellyfin.Controller` matching the server
   (12.4.x), `build.yaml` `targetAbi` aligned, or the plugin won't load.
-- **Relay auth:** Jellyfin's player fetches the `.strm` URL; plan `[AllowAnonymous]` +
-  localhost/shared-secret binding rather than Jellyfin auth on the relay route.
+- **Relay auth:** Jellyfin's player fetches the `.strm` URL, so the route is
+  `[AllowAnonymous]` and each link carries an HMAC of its item id (`StreamLink`).
 - **`.nfo` matching:** rely on **ProviderIds** (IMDb/TMDb) for exact identification;
   set the Jellyfin library to **prefer local metadata/images** so it doesn't re-scrape.
 - **Secrets at rest:** Jellyfin stores plugin config as **plaintext XML** (no secret vault).
@@ -209,5 +209,5 @@ Full v1 pipeline validated live 2026-12 (same account):
 - Build: `dotnet publish -c Release` → `Jellyfin.Plugin.EmbyBridge.dll` (the deliverable).
 - Deploy (other workstream): drop the `.dll` (+ `meta.json`) into Jellyfin's
   `config/plugins/EmbyBridge/` (Docker: the mapped plugins volume), restart Jellyfin.
-- Then: add the sync directory as a **Movies** library set to prefer local metadata,
+- Then: add the `Movies` subfolder of the sync directory as a **Movies** library and `Shows` as a **Shows** library, set to prefer local metadata,
   sign in on the plugin config page, pick libraries, run the sync task.

@@ -23,7 +23,7 @@ against a mock Emby server, not yet with a live account on 12.4).
      `.nfo`/artwork — Jellyfin scrapes detail from the series ids. Scales to ~200k+
      episodes. ✅ built + endpoints/layout validated live
 3. **Range-aware playback relay** — `GET /EmbyBridge/Stream/{itemId}`, item-type
-   agnostic (movies + episodes). ✅ built; upstream returns HTTP 206 for ranged requests
+   agnostic (movies + episodes), signed links, expired Emby logins renewed during playback. ✅ built; upstream returns HTTP 206 for ranged requests
 
 See [`docs/PLAN.md`](docs/PLAN.md) for the full scope, architecture, auth flow,
 gotchas and the v2 roadmap.
@@ -54,6 +54,19 @@ mapped config volume) and copy **only** these two files into it:
 Restart Jellyfin. The plugin appears under **Dashboard → Plugins → Emby Bridge**;
 its config page drives Emby Connect sign-in, server + library selection, and the
 sync runs from **Dashboard → Scheduled Tasks → "Emby Bridge: Sync libraries"**.
+
+Then add **two** Jellyfin libraries: a *Movies* library on the `Movies` subfolder of the
+sync directory and a *Shows* library on its `Shows` subfolder.
+
+### Stream links
+
+Each `.strm` link carries a signature, so an item cannot be streamed by guessing its id.
+Treat the files as private: anyone who has a complete link can play that item. Signing out
+makes all existing links stop working; the next sync writes new ones.
+
+Upgrading from 1.0: older links have no signature and stop working. Run the sync, point
+your libraries at the two subfolders, then delete the old folders directly under the sync
+directory.
 
 ## Licence
 
