@@ -28,6 +28,17 @@ against a mock Emby server, not yet with a live account on 12.4).
 See [`docs/PLAN.md`](docs/PLAN.md) for the full scope, architecture, auth flow,
 gotchas and the v2 roadmap.
 
+## Install
+
+In Jellyfin 12.4, open **Dashboard → Plugins → Manage repositories**, add
+
+```
+https://github.com/Stayingfalse/jellyfin-plugin-embybridge/releases/latest/download/manifest.json
+```
+
+then install **Emby Bridge** from the catalogue and restart Jellyfin. New versions are installed
+by Jellyfin's own plugin update task and take effect at the next restart.
+
 ## Build
 
 Requires the .NET 10 SDK and a `Jellyfin.Controller` version matching your server

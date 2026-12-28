@@ -226,10 +226,11 @@ Full v1 pipeline validated live 2026-12 (same account):
 - Hardened auth: auto re-exchange, clear "reconnect" state on config page, backoff.
 - Multi-server selection + per-server libraries.
 - Picture-based subtitles (PGS) without reading the whole video.
-- Installable plugin repo (zipped package + manifest served from a URL). Jellyfin fetches it
-  without credentials, so it needs a public address.
 
 ## Build & deploy handoff
+- Release: raise the version, run `docs/package.sh "What changed"`, attach `dist/*.zip` and
+  `dist/manifest.json` to a GitHub release tagged `v<version>`. Every release needs a manifest:
+  Jellyfin reads the one of the latest release.
 - Build: `dotnet publish -c Release` → `Jellyfin.Plugin.EmbyBridge.dll` (the deliverable).
 - Deploy (other workstream): drop the `.dll` (+ `meta.json`) into Jellyfin's
   `config/plugins/EmbyBridge/` (Docker: the mapped plugins volume), restart Jellyfin.
