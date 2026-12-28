@@ -16,10 +16,13 @@ Emby Connect account; not yet exercised inside a running Jellyfin.
 
 1. **Auth** — Emby Connect sign-in (PIN + username/password fallback) and the
    per-server token exchange. ✅ built + validated live
-2. **Library-filtered sync task** — `.strm` + `.nfo` (with IMDb/TMDb/TVDb ids) +
-   artwork, folder-per-movie, incremental. ✅ built + endpoints validated live
-3. **Range-aware playback relay** — `GET /EmbyBridge/Stream/{itemId}`. ✅ built;
-   upstream returns HTTP 206 for ranged requests
+2. **Library-filtered sync task** — incremental, paced:
+   - Movies: folder-per-movie `.strm` + `movie.nfo` (IMDb/TMDb/TVDb ids) + artwork.
+   - TV (lean): `Series (Year)/tvshow.nfo` + `Season NN/… SxxEyy.strm`; no per-episode
+     `.nfo`/artwork — Jellyfin scrapes detail from the series ids. Scales to ~200k+
+     episodes. ✅ built + endpoints/layout validated live
+3. **Range-aware playback relay** — `GET /EmbyBridge/Stream/{itemId}`, item-type
+   agnostic (movies + episodes). ✅ built; upstream returns HTTP 206 for ranged requests
 
 See [`docs/PLAN.md`](docs/PLAN.md) for the full scope, architecture, auth flow,
 gotchas and the v2 roadmap.

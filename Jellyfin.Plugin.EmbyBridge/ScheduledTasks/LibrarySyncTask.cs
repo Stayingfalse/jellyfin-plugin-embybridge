@@ -16,13 +16,16 @@ using Microsoft.Extensions.Logging;
 namespace Jellyfin.Plugin.EmbyBridge.ScheduledTasks;
 
 /// <summary>
-/// Writes a playback-only catalogue (folder-per-movie: .strm + movie.nfo + artwork)
-/// for the selected remote Emby libraries. Incremental: existing folders are skipped.
-/// No media is downloaded.
+/// Writes a playback-only catalogue for the selected remote Emby libraries.
+/// Movies: folder-per-movie (.strm + movie.nfo + artwork). TV: series folders with a
+/// tvshow.nfo (provider ids) and SxxEyy .strm files per episode — lean, no per-episode
+/// .nfo or artwork (Jellyfin scrapes episode detail from the ids). Incremental and
+/// paced. No media is downloaded.
 /// </summary>
 public class LibrarySyncTask : IScheduledTask
 {
     private const int PageSize = 200;
+    private const int PageDelayMs = 150; // gentle pacing between pages
 
     private readonly ConnectClient _connect;
     private readonly ILogger<LibrarySyncTask> _logger;
@@ -45,7 +48,7 @@ public class LibrarySyncTask : IScheduledTask
     public string Key => "EmbyBridgeLibrarySync";
 
     /// <inheritdoc />
-    public string Description => "Writes .strm/.nfo/artwork for the selected remote Emby libraries (playback-only; no media is downloaded).";
+    public string Description => "Writes .strm/.nfo for the selected remote Emby libraries (playback-only; no media is downloaded).";
 
     /// <inheritdoc />
     public string Category => "Emby Bridge";
@@ -87,57 +90,61 @@ public class LibrarySyncTask : IScheduledTask
             ? "http://localhost:8096"
             : c.StreamBaseUrl.TrimEnd('/');
 
-        // Estimate total for progress reporting (one lightweight count per library).
-        var total = 0;
+        // Map each selected library to its collection type (movies vs tvshows).
+        var views = await GetViewsWithReauth(c, cancellationToken).ConfigureAwait(false);
+        var typeById = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        foreach (var v in views)
+        {
+            if (!string.IsNullOrEmpty(v.Id))
+            {
+                typeById[v.Id!] = v.CollectionType ?? string.Empty;
+            }
+        }
+
+        // Estimate total work for progress (lightweight count calls).
+        long total = 0;
         foreach (var lib in c.SelectedLibraryIds)
         {
-            var head = await FetchPageWithReauth(c, lib, 0, 0, cancellationToken).ConfigureAwait(false);
-            total += head.TotalRecordCount;
+            if (IsTv(typeById, lib))
+            {
+                total += await CountAsync(c, lib, "Series", cancellationToken).ConfigureAwait(false);
+                total += await CountAsync(c, lib, "Episode", cancellationToken).ConfigureAwait(false);
+            }
+            else
+            {
+                total += await CountAsync(c, lib, "Movie", cancellationToken).ConfigureAwait(false);
+            }
         }
 
         total = Math.Max(total, 1);
-        int processed = 0, written = 0, skipped = 0;
+        long processed = 0;
+        int written = 0, skipped = 0;
+
+        void Bump(bool didWrite)
+        {
+            processed++;
+            if (didWrite)
+            {
+                written++;
+            }
+            else
+            {
+                skipped++;
+            }
+
+            progress.Report(Math.Min(100.0, processed * 100.0 / total));
+        }
 
         foreach (var lib in c.SelectedLibraryIds)
         {
             cancellationToken.ThrowIfCancellationRequested();
-            var startIndex = 0;
-            while (true)
+            if (IsTv(typeById, lib))
             {
-                var page = await FetchPageWithReauth(c, lib, startIndex, PageSize, cancellationToken).ConfigureAwait(false);
-                if (page.Items.Count == 0)
-                {
-                    break;
-                }
-
-                foreach (var movie in page.Items)
-                {
-                    cancellationToken.ThrowIfCancellationRequested();
-                    try
-                    {
-                        if (await WriteMovieAsync(c, baseUrl, movie, cancellationToken).ConfigureAwait(false))
-                        {
-                            written++;
-                        }
-                        else
-                        {
-                            skipped++;
-                        }
-                    }
-                    catch (Exception ex) when (ex is not OperationCanceledException)
-                    {
-                        _logger.LogWarning(ex, "Emby Bridge: failed to write {Name}", movie.Name);
-                    }
-
-                    processed++;
-                    progress.Report(Math.Min(100.0, processed * 100.0 / total));
-                }
-
-                startIndex += page.Items.Count;
-                if (startIndex >= page.TotalRecordCount)
-                {
-                    break;
-                }
+                await SyncTvLibraryAsync(c, baseUrl, lib, Bump, cancellationToken).ConfigureAwait(false);
+            }
+            else
+            {
+                await SyncMovieLibraryAsync(c, baseUrl, lib, Bump, cancellationToken).ConfigureAwait(false);
             }
         }
 
@@ -147,27 +154,49 @@ public class LibrarySyncTask : IScheduledTask
             written, skipped, processed);
     }
 
-    private async Task<ItemsResult<MovieItem>> FetchPageWithReauth(
-        PluginConfiguration c, string lib, int startIndex, int limit, CancellationToken ct)
+    private static bool IsTv(IReadOnlyDictionary<string, string> typeById, string lib)
+        => typeById.TryGetValue(lib, out var t) && string.Equals(t, "tvshows", StringComparison.OrdinalIgnoreCase);
+
+    // ------------------------------------------------------------------- movies
+
+    private async Task SyncMovieLibraryAsync(
+        PluginConfiguration c, string baseUrl, string lib, Action<bool> bump, CancellationToken ct)
     {
-        try
+        var startIndex = 0;
+        while (true)
         {
-            return await _connect.GetMoviesPageAsync(
-                c.ServerUrl, c.LocalUserId, c.AccessToken, lib, startIndex, limit, c.DeviceId, ct).ConfigureAwait(false);
-        }
-        catch (ConnectClient.ConnectException ex) when (ex.StatusCode == HttpStatusCode.Unauthorized)
-        {
-            _logger.LogInformation("Emby Bridge: local token rejected (401); re-exchanging access key.");
-            var exr = await _connect.ExchangeAsync(c.ServerUrl, c.ConnectUserId, c.AccessKey, c.DeviceId, ct).ConfigureAwait(false);
-            if (!string.IsNullOrEmpty(exr.AccessToken) && !string.IsNullOrEmpty(exr.LocalUserId))
+            var page = await FetchPageWithReauth<MovieItem>(
+                c, lib, "Movie",
+                "Overview,Genres,ProductionYear,ProviderIds,CommunityRating,OfficialRating,RunTimeTicks",
+                startIndex, PageSize, ct).ConfigureAwait(false);
+            if (page.Items.Count == 0)
             {
-                c.AccessToken = exr.AccessToken!;
-                c.LocalUserId = exr.LocalUserId!;
-                Plugin.Instance!.SaveConfiguration();
+                break;
             }
 
-            return await _connect.GetMoviesPageAsync(
-                c.ServerUrl, c.LocalUserId, c.AccessToken, lib, startIndex, limit, c.DeviceId, ct).ConfigureAwait(false);
+            foreach (var movie in page.Items)
+            {
+                ct.ThrowIfCancellationRequested();
+                var didWrite = false;
+                try
+                {
+                    didWrite = await WriteMovieAsync(c, baseUrl, movie, ct).ConfigureAwait(false);
+                }
+                catch (Exception ex) when (ex is not OperationCanceledException)
+                {
+                    _logger.LogWarning(ex, "Emby Bridge: failed to write movie {Name}", movie.Name);
+                }
+
+                bump(didWrite);
+            }
+
+            startIndex += page.Items.Count;
+            if (startIndex >= page.TotalRecordCount)
+            {
+                break;
+            }
+
+            await Task.Delay(PageDelayMs, ct).ConfigureAwait(false);
         }
     }
 
@@ -179,20 +208,21 @@ public class LibrarySyncTask : IScheduledTask
             return false;
         }
 
-        var folderName = BuildFolderName(movie);
+        var folderName = movie.ProductionYear is > 0
+            ? Sanitize($"{movie.Name} ({movie.ProductionYear})")
+            : Sanitize(movie.Name!);
         var dir = Path.Combine(c.SyncDirectory, folderName);
         if (Directory.Exists(dir))
         {
-            return false; // incremental: already catalogued
+            return false; // incremental
         }
 
         Directory.CreateDirectory(dir);
-
-        var strmPath = Path.Combine(dir, folderName + ".strm");
-        await File.WriteAllTextAsync(strmPath, $"{baseUrl}/EmbyBridge/Stream/{movie.Id}", ct).ConfigureAwait(false);
-
-        var nfoPath = Path.Combine(dir, "movie.nfo");
-        await File.WriteAllTextAsync(nfoPath, BuildNfo(movie), ct).ConfigureAwait(false);
+        await File.WriteAllTextAsync(
+            Path.Combine(dir, folderName + ".strm"),
+            $"{baseUrl}/EmbyBridge/Stream/{movie.Id}", ct).ConfigureAwait(false);
+        await File.WriteAllTextAsync(
+            Path.Combine(dir, "movie.nfo"), BuildMovieNfo(movie), ct).ConfigureAwait(false);
 
         if (movie.ImageTags.ContainsKey("Primary"))
         {
@@ -211,34 +241,207 @@ public class LibrarySyncTask : IScheduledTask
         return true;
     }
 
-    private static string BuildFolderName(MovieItem m)
-    {
-        var baseName = m.ProductionYear is > 0 ? $"{m.Name} ({m.ProductionYear})" : m.Name!;
-        return Sanitize(baseName);
-    }
+    // ----------------------------------------------------------------------- tv
 
-    private static string Sanitize(string name)
+    private async Task SyncTvLibraryAsync(
+        PluginConfiguration c, string baseUrl, string lib, Action<bool> bump, CancellationToken ct)
     {
-        var invalid = Path.GetInvalidFileNameChars();
-        var sb = new StringBuilder(name.Length);
-        foreach (var ch in name)
+        // Pass 1: series -> folder name map + tvshow.nfo (lean: ids only, Jellyfin scrapes the rest).
+        var seriesFolders = new Dictionary<string, string>(StringComparer.Ordinal);
+        var startIndex = 0;
+        while (true)
         {
-            sb.Append(Array.IndexOf(invalid, ch) >= 0 ? ' ' : ch);
+            var page = await FetchPageWithReauth<SeriesItem>(
+                c, lib, "Series", "ProviderIds,ProductionYear", startIndex, PageSize, ct).ConfigureAwait(false);
+            if (page.Items.Count == 0)
+            {
+                break;
+            }
+
+            foreach (var series in page.Items)
+            {
+                ct.ThrowIfCancellationRequested();
+                var didWrite = false;
+                try
+                {
+                    didWrite = WriteSeries(c, series, seriesFolders);
+                }
+                catch (Exception ex) when (ex is not OperationCanceledException)
+                {
+                    _logger.LogWarning(ex, "Emby Bridge: failed to write series {Name}", series.Name);
+                }
+
+                bump(didWrite);
+            }
+
+            startIndex += page.Items.Count;
+            if (startIndex >= page.TotalRecordCount)
+            {
+                break;
+            }
+
+            await Task.Delay(PageDelayMs, ct).ConfigureAwait(false);
         }
 
-        var cleaned = sb.ToString().Trim().TrimEnd('.').Trim();
-        while (cleaned.Contains("  ", StringComparison.Ordinal))
+        // Pass 2: episodes -> SxxEyy .strm in the right season folder.
+        startIndex = 0;
+        while (true)
         {
-            cleaned = cleaned.Replace("  ", " ", StringComparison.Ordinal);
-        }
+            var page = await FetchPageWithReauth<EpisodeItem>(
+                c, lib, "Episode", string.Empty, startIndex, PageSize, ct).ConfigureAwait(false);
+            if (page.Items.Count == 0)
+            {
+                break;
+            }
 
-        return string.IsNullOrEmpty(cleaned) ? "Unknown" : cleaned;
+            foreach (var episode in page.Items)
+            {
+                ct.ThrowIfCancellationRequested();
+                var didWrite = false;
+                try
+                {
+                    didWrite = await WriteEpisodeAsync(c, baseUrl, episode, seriesFolders, ct).ConfigureAwait(false);
+                }
+                catch (Exception ex) when (ex is not OperationCanceledException)
+                {
+                    _logger.LogWarning(ex, "Emby Bridge: failed to write episode {Name}", episode.Name);
+                }
+
+                bump(didWrite);
+            }
+
+            startIndex += page.Items.Count;
+            if (startIndex >= page.TotalRecordCount)
+            {
+                break;
+            }
+
+            await Task.Delay(PageDelayMs, ct).ConfigureAwait(false);
+        }
     }
 
-    private static string BuildNfo(MovieItem m)
+    private bool WriteSeries(PluginConfiguration c, SeriesItem series, IDictionary<string, string> seriesFolders)
+    {
+        if (string.IsNullOrEmpty(series.Id) || string.IsNullOrWhiteSpace(series.Name))
+        {
+            return false;
+        }
+
+        var folderName = series.ProductionYear is > 0
+            ? Sanitize($"{series.Name} ({series.ProductionYear})")
+            : Sanitize(series.Name!);
+        seriesFolders[series.Id!] = folderName;
+
+        var dir = Path.Combine(c.SyncDirectory, folderName);
+        var nfoPath = Path.Combine(dir, "tvshow.nfo");
+        if (File.Exists(nfoPath))
+        {
+            return false; // incremental
+        }
+
+        Directory.CreateDirectory(dir);
+        File.WriteAllText(nfoPath, BuildTvshowNfo(series));
+        return true;
+    }
+
+    private async Task<bool> WriteEpisodeAsync(
+        PluginConfiguration c, string baseUrl, EpisodeItem episode,
+        IReadOnlyDictionary<string, string> seriesFolders, CancellationToken ct)
+    {
+        if (string.IsNullOrEmpty(episode.Id) || episode.IndexNumber is null)
+        {
+            return false; // cannot name reliably without an episode number
+        }
+
+        string? folderName = null;
+        if (!string.IsNullOrEmpty(episode.SeriesId))
+        {
+            seriesFolders.TryGetValue(episode.SeriesId!, out folderName);
+        }
+
+        if (string.IsNullOrEmpty(folderName))
+        {
+            if (string.IsNullOrWhiteSpace(episode.SeriesName))
+            {
+                return false;
+            }
+
+            folderName = Sanitize(episode.SeriesName!);
+        }
+
+        var season = episode.ParentIndexNumber ?? 1;
+        var seasonDir = Path.Combine(c.SyncDirectory, folderName!, $"Season {season:D2}");
+        var strmName = $"{folderName} S{season:D2}E{episode.IndexNumber.Value:D2}.strm";
+        var strmPath = Path.Combine(seasonDir, strmName);
+        if (File.Exists(strmPath))
+        {
+            return false; // incremental
+        }
+
+        Directory.CreateDirectory(seasonDir);
+        await File.WriteAllTextAsync(strmPath, $"{baseUrl}/EmbyBridge/Stream/{episode.Id}", ct).ConfigureAwait(false);
+        return true;
+    }
+
+    // --------------------------------------------------------------- transport
+
+    private async Task<ItemsResult<T>> FetchPageWithReauth<T>(
+        PluginConfiguration c, string lib, string includeTypes, string fields,
+        int startIndex, int limit, CancellationToken ct)
+    {
+        try
+        {
+            return await _connect.GetItemsPageAsync<T>(
+                c.ServerUrl, c.LocalUserId, c.AccessToken, lib, includeTypes, fields, startIndex, limit, c.DeviceId, ct)
+                .ConfigureAwait(false);
+        }
+        catch (ConnectClient.ConnectException ex) when (ex.StatusCode == HttpStatusCode.Unauthorized)
+        {
+            await ReExchangeAsync(c, ct).ConfigureAwait(false);
+            return await _connect.GetItemsPageAsync<T>(
+                c.ServerUrl, c.LocalUserId, c.AccessToken, lib, includeTypes, fields, startIndex, limit, c.DeviceId, ct)
+                .ConfigureAwait(false);
+        }
+    }
+
+    private async Task<IReadOnlyList<ServerView>> GetViewsWithReauth(PluginConfiguration c, CancellationToken ct)
+    {
+        try
+        {
+            return await _connect.GetViewsAsync(c.ServerUrl, c.LocalUserId, c.AccessToken, c.DeviceId, ct)
+                .ConfigureAwait(false);
+        }
+        catch (ConnectClient.ConnectException ex) when (ex.StatusCode == HttpStatusCode.Unauthorized)
+        {
+            await ReExchangeAsync(c, ct).ConfigureAwait(false);
+            return await _connect.GetViewsAsync(c.ServerUrl, c.LocalUserId, c.AccessToken, c.DeviceId, ct)
+                .ConfigureAwait(false);
+        }
+    }
+
+    private async Task<int> CountAsync(PluginConfiguration c, string lib, string includeTypes, CancellationToken ct)
+    {
+        var page = await FetchPageWithReauth<CountProbe>(c, lib, includeTypes, string.Empty, 0, 0, ct).ConfigureAwait(false);
+        return page.TotalRecordCount;
+    }
+
+    private async Task ReExchangeAsync(PluginConfiguration c, CancellationToken ct)
+    {
+        _logger.LogInformation("Emby Bridge: local token rejected (401); re-exchanging access key.");
+        var exr = await _connect.ExchangeAsync(c.ServerUrl, c.ConnectUserId, c.AccessKey, c.DeviceId, ct).ConfigureAwait(false);
+        if (!string.IsNullOrEmpty(exr.AccessToken) && !string.IsNullOrEmpty(exr.LocalUserId))
+        {
+            c.AccessToken = exr.AccessToken!;
+            c.LocalUserId = exr.LocalUserId!;
+            Plugin.Instance!.SaveConfiguration();
+        }
+    }
+
+    // ------------------------------------------------------------------- nfo
+
+    private static string BuildMovieNfo(MovieItem m)
     {
         var movie = new XElement("movie", new XElement("title", m.Name));
-
         if (m.ProductionYear is > 0)
         {
             movie.Add(new XElement("year", m.ProductionYear));
@@ -269,17 +472,33 @@ public class LibrarySyncTask : IScheduledTask
             movie.Add(new XElement("genre", genre));
         }
 
-        AddUniqueId(movie, m, "Imdb", "imdb", isDefault: true);
-        AddUniqueId(movie, m, "Tmdb", "tmdb", isDefault: false);
-        AddUniqueId(movie, m, "Tvdb", "tvdb", isDefault: false);
-
-        var doc = new XDocument(new XDeclaration("1.0", "utf-8", "yes"), movie);
-        return doc.Declaration + Environment.NewLine + doc;
+        AddUniqueIds(movie, m.ProviderIds);
+        return Serialize(movie);
     }
 
-    private static void AddUniqueId(XElement movie, MovieItem m, string providerKey, string type, bool isDefault)
+    private static string BuildTvshowNfo(SeriesItem s)
     {
-        if (!m.ProviderIds.TryGetValue(providerKey, out var value) || string.IsNullOrEmpty(value))
+        var tvshow = new XElement("tvshow", new XElement("title", s.Name));
+        if (s.ProductionYear is > 0)
+        {
+            tvshow.Add(new XElement("year", s.ProductionYear));
+        }
+
+        AddUniqueIds(tvshow, s.ProviderIds);
+        return Serialize(tvshow);
+    }
+
+    private static void AddUniqueIds(XElement root, IReadOnlyDictionary<string, string> providerIds)
+    {
+        AddUniqueId(root, providerIds, "Imdb", "imdb", isDefault: true);
+        AddUniqueId(root, providerIds, "Tmdb", "tmdb", isDefault: false);
+        AddUniqueId(root, providerIds, "Tvdb", "tvdb", isDefault: false);
+    }
+
+    private static void AddUniqueId(
+        XElement root, IReadOnlyDictionary<string, string> providerIds, string providerKey, string type, bool isDefault)
+    {
+        if (!providerIds.TryGetValue(providerKey, out var value) || string.IsNullOrEmpty(value))
         {
             return;
         }
@@ -290,11 +509,39 @@ public class LibrarySyncTask : IScheduledTask
             element.Add(new XAttribute("default", "true"));
         }
 
-        movie.Add(element);
-
+        root.Add(element);
         if (type == "imdb")
         {
-            movie.Add(new XElement("id", value));
+            root.Add(new XElement("id", value));
         }
+    }
+
+    private static string Serialize(XElement root)
+    {
+        var doc = new XDocument(new XDeclaration("1.0", "utf-8", "yes"), root);
+        return doc.Declaration + Environment.NewLine + doc;
+    }
+
+    private static string Sanitize(string name)
+    {
+        var invalid = Path.GetInvalidFileNameChars();
+        var sb = new StringBuilder(name.Length);
+        foreach (var ch in name)
+        {
+            sb.Append(Array.IndexOf(invalid, ch) >= 0 ? ' ' : ch);
+        }
+
+        var cleaned = sb.ToString().Trim().TrimEnd('.').Trim();
+        while (cleaned.Contains("  ", StringComparison.Ordinal))
+        {
+            cleaned = cleaned.Replace("  ", " ", StringComparison.Ordinal);
+        }
+
+        return string.IsNullOrEmpty(cleaned) ? "Unknown" : cleaned;
+    }
+
+    /// <summary>Minimal shape for count-only (Limit=0) requests.</summary>
+    private sealed class CountProbe
+    {
     }
 }

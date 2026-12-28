@@ -223,6 +223,54 @@ public class MovieItem
     public List<string> BackdropImageTags { get; set; } = new();
 }
 
+/// <summary>A series item from Users/{id}/Items (IncludeItemTypes=Series).</summary>
+public class SeriesItem
+{
+    /// <summary>Gets or sets the series id.</summary>
+    [JsonPropertyName("Id")]
+    public string? Id { get; set; }
+
+    /// <summary>Gets or sets the series title.</summary>
+    [JsonPropertyName("Name")]
+    public string? Name { get; set; }
+
+    /// <summary>Gets or sets the first-air year.</summary>
+    [JsonPropertyName("ProductionYear")]
+    public int? ProductionYear { get; set; }
+
+    /// <summary>Gets or sets the external provider ids (Imdb, Tmdb, Tvdb, …).</summary>
+    [JsonPropertyName("ProviderIds")]
+    public Dictionary<string, string> ProviderIds { get; set; } = new();
+}
+
+/// <summary>An episode item from Users/{id}/Items (IncludeItemTypes=Episode).</summary>
+public class EpisodeItem
+{
+    /// <summary>Gets or sets the episode id (used for the stream relay URL).</summary>
+    [JsonPropertyName("Id")]
+    public string? Id { get; set; }
+
+    /// <summary>Gets or sets the episode title.</summary>
+    [JsonPropertyName("Name")]
+    public string? Name { get; set; }
+
+    /// <summary>Gets or sets the parent series id.</summary>
+    [JsonPropertyName("SeriesId")]
+    public string? SeriesId { get; set; }
+
+    /// <summary>Gets or sets the parent series name.</summary>
+    [JsonPropertyName("SeriesName")]
+    public string? SeriesName { get; set; }
+
+    /// <summary>Gets or sets the season number (ParentIndexNumber).</summary>
+    [JsonPropertyName("ParentIndexNumber")]
+    public int? ParentIndexNumber { get; set; }
+
+    /// <summary>Gets or sets the episode number within the season (IndexNumber).</summary>
+    [JsonPropertyName("IndexNumber")]
+    public int? IndexNumber { get; set; }
+}
+
 /// <summary>A paged items envelope (from Users/{id}/Items and Users/{id}/Views).</summary>
 /// <typeparam name="T">The item type.</typeparam>
 public class ItemsResult<T>

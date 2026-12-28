@@ -44,9 +44,26 @@ everything else.
 **Filtering decision:** filter by **library** (whole-library selection). Metadata/artwork
 (`.nfo` + images) **pulled forward from v2** so a larger set identifies cleanly.
 
-### Explicitly out of v1
-- TV show / season / episode hierarchy
-- Stale-file cleanup / delta reconciliation (v1 adds + skips-existing only)
+### TV support (lean) — added after v1
+- Library picker also offers `tvshows`-type libraries; the sync dispatches by
+  `CollectionType`.
+- **Two-pass walk per TV library:** pass 1 enumerates `Series` and writes one
+  `tvshow.nfo` (title, year, IMDb/TMDb/TVDb `uniqueid`s) per series; pass 2
+  enumerates `Episode` recursively and writes `Series (Year)/Season NN/Series (Year)
+  SxxEyy.strm` (season = `ParentIndexNumber`, episode = `IndexNumber`).
+- **Lean by design:** no per-episode `.nfo`, no artwork pulled from Emby. Jellyfin
+  scrapes series art + episode titles/plots/thumbnails from the provider ids. This is
+  the only sane choice at ~221k episodes: ~243k light files, zero image pulls, instead
+  of ~720k files + 221k image downloads hammering the source.
+- **Paced + incremental:** one request at a time, a short delay between pages, and
+  existing `.strm`/`tvshow.nfo` are skipped so re-runs only add new episodes.
+- Episodes stream through the same relay (`/Videos/{id}/stream?Static=true`), verified
+  to return HTTP 206 for an episode item — no relay changes needed.
+- **Caveat to keep in mind:** bridging a ~221k-episode library means Jellyfin itself
+  hosts a ~221k-item library; its own scans/backups get heavy. Scope by library.
+
+### Explicitly out of scope (for now)
+- Stale-file cleanup / delta reconciliation (adds + skips-existing only)
 - Multi-server management
 - Installable-repo packaging (dev = copy the built `.dll` in)
 
@@ -180,9 +197,9 @@ Full v1 pipeline validated live 2026-12 (same account):
   forward `Range`, copy `206`/`Content-Range`/`Content-Length`/`Accept-Ranges`/`Content-Type`.
 
 ## v2 roadmap (still playback-only)
-- TV hierarchy: Series → Season → Episode `.strm` layout + naming.
-- Richer metadata/artwork edge cases; items lacking ProviderIds.
-- **Stale `.strm` cleanup / delta sync** when titles disappear from Emby.
+- Richer metadata/artwork edge cases; items lacking ProviderIds; optional per-episode
+  `.nfo`/thumbnails for smaller TV libraries.
+- **Stale `.strm` cleanup / delta sync** when titles/episodes disappear from Emby.
 - Hardened auth: auto re-exchange, clear "reconnect" state on config page, backoff.
 - Multi-server selection + per-server libraries.
 - Playback polish: subtitle/audio stream passthrough, direct-play profile tuning.

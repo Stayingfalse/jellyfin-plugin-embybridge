@@ -201,7 +201,42 @@ public class ConnectClient
 
     // ------------------------------------------------------------------- items
 
-    /// <summary>Fetches one page of movies from a library (ParentId), server-side filtered.</summary>
+    /// <summary>Fetches one page of items of a given type from a library (ParentId).</summary>
+    /// <typeparam name="T">The item model to deserialize.</typeparam>
+    /// <param name="serverUrl">The target server base URL.</param>
+    /// <param name="localUserId">The local user id.</param>
+    /// <param name="accessToken">The local access token.</param>
+    /// <param name="parentId">The library (view) id.</param>
+    /// <param name="includeItemTypes">Comma-separated item types, e.g. "Movie", "Series", "Episode".</param>
+    /// <param name="fields">Comma-separated extra Fields to request (may be empty).</param>
+    /// <param name="startIndex">The page offset.</param>
+    /// <param name="limit">The page size (0 counts only).</param>
+    /// <param name="deviceId">The stable device id.</param>
+    /// <param name="cancellationToken">A cancellation token.</param>
+    /// <returns>A page of items plus the total record count.</returns>
+    public async Task<ItemsResult<T>> GetItemsPageAsync<T>(
+        string serverUrl, string localUserId, string accessToken, string parentId,
+        string includeItemTypes, string fields, int startIndex, int limit, string deviceId,
+        CancellationToken cancellationToken)
+    {
+        var query =
+            $"ParentId={Uri.EscapeDataString(parentId)}&Recursive=true&IncludeItemTypes={includeItemTypes}"
+            + $"&StartIndex={startIndex}&Limit={limit}&SortBy=SortName&EnableTotalRecordCount=true";
+        if (!string.IsNullOrEmpty(fields))
+        {
+            query += $"&Fields={fields}";
+        }
+
+        var url = $"{serverUrl}/emby/Users/{Uri.EscapeDataString(localUserId)}/Items?{query}";
+        using var request = new HttpRequestMessage(HttpMethod.Get, url);
+        request.Headers.TryAddWithoutValidation("X-Emby-Token", accessToken);
+        request.Headers.TryAddWithoutValidation("X-Emby-Authorization", BuildAuthorization(deviceId, accessToken));
+
+        var body = await SendAsync(request, $"items/{includeItemTypes}", cancellationToken).ConfigureAwait(false);
+        return Deserialize<ItemsResult<T>>(body, "items");
+    }
+
+    /// <summary>Fetches one page of movies from a library (ParentId), with the sync Fields.</summary>
     /// <param name="serverUrl">The target server base URL.</param>
     /// <param name="localUserId">The local user id.</param>
     /// <param name="accessToken">The local access token.</param>
@@ -211,23 +246,13 @@ public class ConnectClient
     /// <param name="deviceId">The stable device id.</param>
     /// <param name="cancellationToken">A cancellation token.</param>
     /// <returns>A page of movies plus the total record count.</returns>
-    public async Task<ItemsResult<MovieItem>> GetMoviesPageAsync(
+    public Task<ItemsResult<MovieItem>> GetMoviesPageAsync(
         string serverUrl, string localUserId, string accessToken, string parentId,
         int startIndex, int limit, string deviceId, CancellationToken cancellationToken)
-    {
-        const string fields = "Overview,Genres,ProductionYear,ProviderIds,CommunityRating,OfficialRating,RunTimeTicks";
-        var query =
-            $"ParentId={Uri.EscapeDataString(parentId)}&Recursive=true&IncludeItemTypes=Movie"
-            + $"&Fields={fields}&StartIndex={startIndex}&Limit={limit}&SortBy=SortName"
-            + "&EnableTotalRecordCount=true&EnableImageTypes=Primary,Backdrop";
-        var url = $"{serverUrl}/emby/Users/{Uri.EscapeDataString(localUserId)}/Items?{query}";
-        using var request = new HttpRequestMessage(HttpMethod.Get, url);
-        request.Headers.TryAddWithoutValidation("X-Emby-Token", accessToken);
-        request.Headers.TryAddWithoutValidation("X-Emby-Authorization", BuildAuthorization(deviceId, accessToken));
-
-        var body = await SendAsync(request, "items", cancellationToken).ConfigureAwait(false);
-        return Deserialize<ItemsResult<MovieItem>>(body, "items");
-    }
+        => GetItemsPageAsync<MovieItem>(
+            serverUrl, localUserId, accessToken, parentId, "Movie",
+            "Overview,Genres,ProductionYear,ProviderIds,CommunityRating,OfficialRating,RunTimeTicks",
+            startIndex, limit, deviceId, cancellationToken);
 
     /// <summary>Downloads an image to a file. Returns false (no throw) when absent.</summary>
     /// <param name="absoluteUrl">The full image URL on the target server.</param>
