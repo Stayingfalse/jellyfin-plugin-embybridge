@@ -6,6 +6,7 @@ using Jellyfin.Plugin.EmbyBridge.Sync;
 using MediaBrowser.Controller;
 using MediaBrowser.Controller.Library;
 using MediaBrowser.Controller.MediaEncoding;
+using MediaBrowser.Controller.MediaSegments;
 using MediaBrowser.Controller.Plugins;
 using Microsoft.Extensions.DependencyInjection;
 
@@ -38,6 +39,8 @@ public class PluginServiceRegistrator : IPluginServiceRegistrator
             inner, sp.GetRequiredService<PlaybackDetails>(), sp.GetRequiredService<PlaybackNotices>()));
         Wrap<ISubtitleEncoder>(serviceCollection, (inner, sp) => new BridgeSubtitleEncoder(
             inner, sp.GetRequiredService<PlaybackDetails>()));
+        Wrap<IMediaSegmentManager>(serviceCollection, (inner, sp) => new BridgeSegmentManager(
+            inner, sp.GetRequiredService<PlaybackDetails>(), sp.GetRequiredService<PlaybackNotices>()));
         Wrap<IUserDataManager>(serviceCollection, (inner, sp) => new BridgeUserDataManager(
             inner, sp.GetRequiredService<PlaybackNotices>()));
     }

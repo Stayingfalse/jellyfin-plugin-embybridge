@@ -221,6 +221,8 @@ Full v1 pipeline validated live 2026-12 (same account):
   More than 1000 titles, or a run that was killed, leads to a normal library scan.
 
 ## v2 roadmap (still playback-only)
+
+- Not wanted: copying or syncing watch history from Emby. Watched status lives in Jellyfin only.
 - Richer metadata/artwork edge cases; items lacking ProviderIds; optional per-episode
   `.nfo`/thumbnails for smaller TV libraries.
 - Hardened auth: auto re-exchange, clear "reconnect" state on config page, backoff.

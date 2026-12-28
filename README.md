@@ -99,6 +99,8 @@ titles the plugin supplies the file details from Emby instead, with one small re
 Titles whose details are incomplete or ambiguous (Dolby Vision, several versions, gaps in
 the stream list) are still inspected.
 
+- **Skip Intro:** intros and credits that Emby marked show up as Jellyfin media segments, so
+  apps that support them can offer to skip. They are looked up when a title is played.
 - **Subtitles:** text subtitles come from Emby as separate files, so Jellyfin does not have
   to read the whole video first. Picture-based ones (PGS, VobSub) still need that.
 - **Converting:** Jellyfin reads the video through its own internal address rather than the

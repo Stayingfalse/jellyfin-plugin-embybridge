@@ -9,6 +9,7 @@ using System.Security.Cryptography;
 using System.Text;
 using System.Threading;
 using System.Threading.Tasks;
+using Jellyfin.Database.Implementations.Enums;
 using Jellyfin.Plugin.EmbyBridge.EmbyConnect;
 using Jellyfin.Plugin.EmbyBridge.EmbyConnect.Models;
 using MediaBrowser.Common.Configuration;
@@ -218,12 +219,12 @@ public sealed class PlaybackDetails : IDisposable
             out var streams);
         if (reason is not null)
         {
-            return new Details(sourceId, reason, streams, external, null, null, null, null);
+            return new Details(sourceId, reason, streams, external, null, null, null, null, Segments(item));
         }
 
         var source = item.MediaSources[0];
         return new Details(
-            sourceId, null, streams, external, source.Container!.ToLowerInvariant(), source.Size, source.Bitrate, source.RunTimeTicks);
+            sourceId, null, streams, external, source.Container!.ToLowerInvariant(), source.Size, source.Bitrate, source.RunTimeTicks, Segments(item));
     }
 
     private async Task SaveAsync(Video video, Details details, CancellationToken cancellationToken)
@@ -273,6 +274,48 @@ public sealed class PlaybackDetails : IDisposable
     private static string Fingerprint(IEnumerable<MediaStream> streams)
         => string.Join('|', streams.OrderBy(s => s.Index).Select(s =>
             $"{s.Index},{s.Type},{s.Codec},{s.CodecTag},{s.Language},{s.Title},{s.BitRate},{s.Width},{s.Channels},{s.IsDefault},{s.IsForced},{s.Path}"));
+
+    // ------------------------------------------------------------- skip buttons
+
+    /// <summary>Gets the intro and credits Emby marked in a title. Empty when there are none, or Emby does not answer.</summary>
+    /// <param name="embyId">The Emby item id.</param>
+    /// <returns>The parts, in ticks.</returns>
+    public async Task<IReadOnlyList<(MediaSegmentType Type, long Start, long End)>> GetSegmentsAsync(string embyId)
+    {
+        try
+        {
+            return (await GetAsync(embyId).ConfigureAwait(false)).Segments;
+        }
+        catch (Exception ex) when (ex is ConnectClient.ConnectException or HttpRequestException or OperationCanceledException)
+        {
+            return [];
+        }
+    }
+
+    private static List<(MediaSegmentType Type, long Start, long End)> Segments(PlayableItem item)
+    {
+        var found = new List<(MediaSegmentType Type, long Start, long End)>();
+        var length = item.MediaSources.Count > 0 ? item.MediaSources[0].RunTimeTicks ?? 0 : 0;
+        long? intro = null;
+        foreach (var mark in (item.Chapters ?? []).OrderBy(x => x.StartPositionTicks))
+        {
+            switch (mark.MarkerType)
+            {
+                case "IntroStart":
+                    intro = mark.StartPositionTicks;
+                    break;
+                case "IntroEnd" when intro is { } start && mark.StartPositionTicks > start:
+                    found.Add((MediaSegmentType.Intro, start, mark.StartPositionTicks));
+                    intro = null;
+                    break;
+                case "CreditsStart" when length > mark.StartPositionTicks:
+                    found.Add((MediaSegmentType.Outro, mark.StartPositionTicks, length));
+                    break;
+            }
+        }
+
+        return found;
+    }
 
     // --------------------------------------------------------------- subtitles
 
@@ -484,5 +527,6 @@ public sealed class PlaybackDetails : IDisposable
         string? Container,
         long? Size,
         long? Bitrate,
-        long? RunTimeTicks);
+        long? RunTimeTicks,
+        IReadOnlyList<(MediaSegmentType Type, long Start, long End)> Segments);
 }

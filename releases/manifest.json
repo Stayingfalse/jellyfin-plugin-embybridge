@@ -8,6 +8,14 @@
     "category": "Metadata",
     "versions": [
       {
+        "version": "1.5.0.0",
+        "changelog": "Skip Intro and credits, where Emby marked them.",
+        "targetAbi": "12.4.0.0",
+        "sourceUrl": "https://raw.githubusercontent.com/Stayingfalse/jellyfin-plugin-embybridge/claude/jellyfin-12.4/releases/emby-bridge_1.5.0.0.zip",
+        "checksum": "87b13b85d8904eb6f264cb12e1b7beb4",
+        "timestamp": "2026-12-28T03:13:51Z"
+      },
+      {
         "version": "1.4.0.0",
         "changelog": "Syncs only what changed, adds single titles without a library scan, removes titles that are gone from Emby, and shows the sync on the plugin page. Includes 1.3: faster starts, message videos and quiet reconnects.",
         "targetAbi": "12.4.0.0",

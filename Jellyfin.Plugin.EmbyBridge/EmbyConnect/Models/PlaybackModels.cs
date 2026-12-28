@@ -7,6 +7,19 @@ public class PlayableItem
 {
     /// <summary>Gets or sets the item's files. More than one when the title has several versions.</summary>
     public List<EmbyMediaSource> MediaSources { get; set; } = new();
+
+    /// <summary>Gets or sets the chapters, among them the marks for intros and credits.</summary>
+    public List<EmbyChapter>? Chapters { get; set; }
+}
+
+/// <summary>A chapter, or a mark Emby made for its skip buttons.</summary>
+public class EmbyChapter
+{
+    /// <summary>Gets or sets where it starts.</summary>
+    public long StartPositionTicks { get; set; }
+
+    /// <summary>Gets or sets the kind: Chapter, IntroStart, IntroEnd or CreditsStart.</summary>
+    public string? MarkerType { get; set; }
 }
 
 /// <summary>One file of an Emby item.</summary>

@@ -260,7 +260,7 @@ public class ConnectClient
     public async Task<PlayableItem> GetPlayableItemAsync(
         string serverUrl, string localUserId, string accessToken, string itemId, string deviceId, CancellationToken cancellationToken)
     {
-        var url = $"{serverUrl}/emby/Users/{Uri.EscapeDataString(localUserId)}/Items/{Uri.EscapeDataString(itemId)}?Fields=MediaSources";
+        var url = $"{serverUrl}/emby/Users/{Uri.EscapeDataString(localUserId)}/Items/{Uri.EscapeDataString(itemId)}?Fields=MediaSources,Chapters";
         using var request = new HttpRequestMessage(HttpMethod.Get, url);
         request.Headers.TryAddWithoutValidation("X-Emby-Token", accessToken);
         request.Headers.TryAddWithoutValidation("X-Emby-Authorization", BuildAuthorization(deviceId, accessToken));
