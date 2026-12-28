@@ -12,7 +12,8 @@ remote account's existing playback access and nothing more.
 ## Status
 
 Early development. v1 feature-complete and validated end to end against a live
-Emby Connect account; not yet exercised inside a running Jellyfin.
+Emby Connect account. Loads, signs in, syncs and plays inside Jellyfin 12.4.0 (tested
+against a mock Emby server, not yet with a live account on 12.4).
 
 1. **Auth** — Emby Connect sign-in (PIN + username/password fallback) and the
    per-server token exchange. ✅ built + validated live
@@ -29,8 +30,8 @@ gotchas and the v2 roadmap.
 
 ## Build
 
-Requires the .NET 8 SDK and a `Jellyfin.Controller` version matching your server
-(10.10.x).
+Requires the .NET 10 SDK and a `Jellyfin.Controller` version matching your server
+(12.4.x).
 
 ```bash
 dotnet publish Jellyfin.Plugin.EmbyBridge -c Release

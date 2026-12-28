@@ -185,8 +185,8 @@ Full v1 pipeline validated live 2026-12 (same account):
 - **Local vs. remote URL** — `/service/servers` returns both; pick deliberately (likely remote).
 - **Cross-origin:** all `connect.emby.media` calls happen **server-side** in our controller,
   not from the config page's browser JS.
-- **Jellyfin ABI / framework:** target `net8.0`, `Jellyfin.Controller` matching the server
-  (10.10.x), `build.yaml` `targetAbi` aligned, or the plugin won't load.
+- **Jellyfin ABI / framework:** target `net10.0`, `Jellyfin.Controller` matching the server
+  (12.4.x), `build.yaml` `targetAbi` aligned, or the plugin won't load.
 - **Relay auth:** Jellyfin's player fetches the `.strm` URL; plan `[AllowAnonymous]` +
   localhost/shared-secret binding rather than Jellyfin auth on the relay route.
 - **`.nfo` matching:** rely on **ProviderIds** (IMDb/TMDb) for exact identification;
