@@ -130,6 +130,25 @@ This closes the PIN unknowns. `ConnectAuthResult` resolves the id from `UserId`,
 `ConnectAccessToken`, so the password path (which uses the other shapes) still works.
 `GET /service/user` with the token also exists (401 without one) as a fallback.
 
+### Full chain validated live 2026-12 (real confirmed PIN, one account)
+All four steps returned HTTP 200 and matched the models:
+- `POST /pin/authenticate` → `{ UserId, AccessToken }`.
+- `GET /service/servers?userId=` → **bare JSON array** of
+  `{ Id, Url, Name, SystemId, AccessKey, LocalAddress, UserType, SupporterKey }`.
+  **Note:** servers expose `Url` (WAN https) + `LocalAddress`; there is **no
+  `RemoteAddress`** field. `ConnectServer.ResolveUrl(preferRemote:true)` already
+  falls back `RemoteAddress → Url → LocalAddress`, so it correctly picks the https `Url`.
+- `GET {server}/Connect/Exchange?format=json&ConnectUserId=` with `X-Emby-Token: {AccessKey}`
+  → `{ LocalUserId, AccessToken }` exactly.
+- `GET {server}/emby/Users/{LocalUserId}/Views` → libraries, each with `Id` (numeric
+  string, used as `ParentId`), `Name`, and `CollectionType` (movies / tvshows /
+  audiobooks / …). v1 library picker can default to `CollectionType == "movies"`.
+
+Still to validate live (needs one more confirmed PIN, used efficiently — persist the
+exchanged local token in one run): the `Users/{id}/Items` movie page shape (confirm
+`ProviderIds` are populated for the `.nfo`), per-library counts, and a `Range` request
+to `{server}/emby/Videos/{id}/stream?Static=true` returning `206` (relay seeking).
+
 ## Gotchas (track as we go)
 
 - **PIN endpoints** — create/poll shapes confirmed live (see auth flow above);
