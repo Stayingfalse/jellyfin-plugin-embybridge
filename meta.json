@@ -1,0 +1,12 @@
+{
+    "guid": "c1be769a-cb4a-4943-bf07-34785f6632ad",
+    "name": "Emby Bridge",
+    "version": "1.0.0.0",
+    "targetAbi": "10.10.0.0",
+    "framework": "net8.0",
+    "owner": "stayingfalse",
+    "overview": "Playback-only bridge that surfaces a remote Emby library inside Jellyfin.",
+    "description": "Playback-only Jellyfin plugin that surfaces a remote Emby server's library via Emby Connect and relays playback on demand. Writes only a catalogue (.strm/.nfo/artwork); does not download or persist media.",
+    "category": "Metadata",
+    "timestamp": "2026-12-28T00:22:05Z"
+}

@@ -37,9 +37,19 @@ The build output `Jellyfin.Plugin.EmbyBridge.dll` is the plugin.
 
 ## Deploy (dev)
 
-Copy the built `.dll` into your Jellyfin server's plugins folder
-(`config/plugins/EmbyBridge/`; in Docker, the mapped plugins volume) and restart
-Jellyfin. The plugin then appears under **Dashboard → Plugins → Emby Bridge**.
+Create `config/plugins/EmbyBridge/` in your Jellyfin server (in Docker, under the
+mapped config volume) and copy **only** these two files into it:
+
+- `Jellyfin.Plugin.EmbyBridge.dll` (from `dotnet publish`, ~88 KB)
+- `meta.json` (in this repo root)
+
+> **Do not** copy the rest of the `publish/` folder. It contains Jellyfin's own
+> framework assemblies (`MediaBrowser.*`, `Jellyfin.*`, `Microsoft.Extensions.*`)
+> which the server already provides — shipping them causes assembly-load conflicts.
+
+Restart Jellyfin. The plugin appears under **Dashboard → Plugins → Emby Bridge**;
+its config page drives Emby Connect sign-in, server + library selection, and the
+sync runs from **Dashboard → Scheduled Tasks → "Emby Bridge: Sync libraries"**.
 
 ## Licence
 
