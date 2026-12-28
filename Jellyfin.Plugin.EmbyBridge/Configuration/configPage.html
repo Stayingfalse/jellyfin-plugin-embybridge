@@ -118,7 +118,11 @@
                     opts.data = JSON.stringify(body);
                     opts.contentType = 'application/json';
                 }
-                return ApiClient.ajax(opts);
+                // ajax rejects with the fetch Response; read our error message out of it.
+                return ApiClient.ajax(opts).catch(function (r) {
+                    if (!r || typeof r.json !== 'function') { throw r; }
+                    return r.json().catch(function () { return null; }).then(function (b) { throw b || {}; });
+                });
             }
 
             // ---- rendering ----
@@ -185,9 +189,7 @@
                 });
             }
 
-            function parseError(xhr) {
-                try { return JSON.parse(xhr.responseText).error; } catch (e) { return null; }
-            }
+            function parseError(e) { return (e && e.error) || null; }
 
             function stopPoll() { if (pollTimer) { clearInterval(pollTimer); pollTimer = null; } }
 

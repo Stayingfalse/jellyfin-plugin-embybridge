@@ -74,7 +74,7 @@ public class ConnectClient
         using var request = new HttpRequestMessage(HttpMethod.Post, $"{ConnectBase}/user/authenticate");
         ApplyConnectHeaders(request, deviceId);
         var payload = JsonSerializer.Serialize(new { nameOrEmail, rawpw });
-        request.Content = new StringContent(payload, Encoding.UTF8, "application/json");
+        request.Content = JsonBody(payload);
 
         var body = await SendAsync(request, "authenticate", cancellationToken).ConfigureAwait(false);
         return Deserialize<ConnectAuthResult>(body, "authenticate");
@@ -93,7 +93,7 @@ public class ConnectClient
         using var request = new HttpRequestMessage(HttpMethod.Post, $"{ConnectBase}/pin");
         ApplyConnectHeaders(request, deviceId);
         var payload = JsonSerializer.Serialize(new { deviceId, appName = AppName });
-        request.Content = new StringContent(payload, Encoding.UTF8, "application/json");
+        request.Content = JsonBody(payload);
 
         var body = await SendAsync(request, "pin/create", cancellationToken).ConfigureAwait(false);
         return Deserialize<PinResult>(body, "pin/create");
@@ -131,7 +131,7 @@ public class ConnectClient
         using var request = new HttpRequestMessage(HttpMethod.Post, $"{ConnectBase}/pin/authenticate");
         ApplyConnectHeaders(request, deviceId);
         var payload = JsonSerializer.Serialize(new { deviceId, pin });
-        request.Content = new StringContent(payload, Encoding.UTF8, "application/json");
+        request.Content = JsonBody(payload);
 
         var body = await SendAsync(request, "pin/authenticate", cancellationToken).ConfigureAwait(false);
         return Deserialize<ConnectAuthResult>(body, "pin/authenticate");
@@ -290,6 +290,13 @@ public class ConnectClient
         request.Headers.TryAddWithoutValidation("X-Emby-Authorization", BuildAuthorization(deviceId, null));
         request.Headers.Accept.Add(new MediaTypeWithQualityHeaderValue("application/json"));
     }
+
+    /// <summary>
+    /// Emby Connect answers 400 to "application/json; charset=utf-8", which is what
+    /// StringContent sends when it is given an encoding.
+    /// </summary>
+    private static StringContent JsonBody(string payload)
+        => new(payload, new MediaTypeHeaderValue("application/json"));
 
     private static string BuildAuthorization(string deviceId, string? token)
     {

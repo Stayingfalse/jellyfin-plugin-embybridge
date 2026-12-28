@@ -128,6 +128,9 @@ build.yaml                          # plugin manifest (targetAbi)
 
 ### PIN (primary) — shapes confirmed against the live API 2026-12
 Probed `connect.emby.media` directly (no credentials needed for create/poll):
+Send `Content-Type: application/json` with no `charset`: with one, Connect answers 400
+(seen live 2026-12-28).
+
 1. `POST https://connect.emby.media/service/pin` — create: body `{ deviceId, appName }`
    → `{ "Id": null, "Pin": "49317", "DeviceId": "...", "IsExpired": false,
        "IsConfirmed": false, "AccessToken": null }`. **Verified.**

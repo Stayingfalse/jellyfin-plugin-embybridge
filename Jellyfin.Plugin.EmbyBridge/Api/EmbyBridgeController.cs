@@ -27,6 +27,10 @@ namespace Jellyfin.Plugin.EmbyBridge.Api;
 [Produces(MediaTypeNames.Application.Json)]
 public class EmbyBridgeController : ControllerBase
 {
+    // Not a 5xx: reverse proxies such as Easypanel's replace those with their own error
+    // page, which hides the message from the config page.
+    private const int UpstreamFailed = StatusCodes.Status422UnprocessableEntity;
+
     private readonly ConnectClient _connect;
     private readonly EmbySession _session;
     private readonly IHttpClientFactory _httpClientFactory;
@@ -100,7 +104,7 @@ public class EmbyBridgeController : ControllerBase
         catch (ConnectClient.ConnectException ex)
         {
             _logger.LogWarning(ex, "Password sign-in failed");
-            return StatusCode(502, new { error = $"Emby Connect sign-in failed ({(int)ex.StatusCode})." });
+            return StatusCode(UpstreamFailed, new { error = $"Emby Connect sign-in failed ({(int)ex.StatusCode})." });
         }
     }
 
@@ -121,7 +125,7 @@ public class EmbyBridgeController : ControllerBase
         catch (ConnectClient.ConnectException ex)
         {
             _logger.LogWarning(ex, "PIN create failed");
-            return StatusCode(502, new { error = $"Could not create a PIN ({(int)ex.StatusCode}). Use the password option below." });
+            return StatusCode(UpstreamFailed, new { error = $"Could not create a PIN ({(int)ex.StatusCode}). Use the password option below." });
         }
     }
 
@@ -158,7 +162,7 @@ public class EmbyBridgeController : ControllerBase
         catch (ConnectClient.ConnectException ex)
         {
             _logger.LogWarning(ex, "PIN poll/exchange failed");
-            return StatusCode(502, new { error = $"PIN sign-in failed ({(int)ex.StatusCode})." });
+            return StatusCode(UpstreamFailed, new { error = $"PIN sign-in failed ({(int)ex.StatusCode})." });
         }
     }
 
@@ -199,14 +203,14 @@ public class EmbyBridgeController : ControllerBase
             var url = server.ResolveUrl(request.PreferRemote);
             if (string.IsNullOrEmpty(url) || string.IsNullOrEmpty(server.AccessKey))
             {
-                return StatusCode(502, new { error = "The selected server has no usable URL or access key." });
+                return StatusCode(UpstreamFailed, new { error = "The selected server has no usable URL or access key." });
             }
 
             var exchange = await _connect.ExchangeAsync(
                 url, c.ConnectUserId, server.AccessKey, deviceId, cancellationToken).ConfigureAwait(false);
             if (string.IsNullOrEmpty(exchange.AccessToken) || string.IsNullOrEmpty(exchange.LocalUserId))
             {
-                return StatusCode(502, new { error = "Exchange did not return a local session." });
+                return StatusCode(UpstreamFailed, new { error = "Exchange did not return a local session." });
             }
 
             c.ServerSystemId = server.SystemId ?? string.Empty;
@@ -223,7 +227,7 @@ public class EmbyBridgeController : ControllerBase
         catch (ConnectClient.ConnectException ex)
         {
             _logger.LogWarning(ex, "Server selection/exchange failed");
-            return StatusCode(502, new { error = $"Could not link that server ({(int)ex.StatusCode})." });
+            return StatusCode(UpstreamFailed, new { error = $"Could not link that server ({(int)ex.StatusCode})." });
         }
     }
 
@@ -268,7 +272,7 @@ public class EmbyBridgeController : ControllerBase
         {
             // Still 401 after a renewal: the access key itself is no longer accepted.
             _logger.LogWarning(ex, "Listing libraries failed");
-            return StatusCode(502, new { error = $"Could not list libraries ({(int)ex.StatusCode}).", needsReauth = (int)ex.StatusCode == 401 });
+            return StatusCode(UpstreamFailed, new { error = $"Could not list libraries ({(int)ex.StatusCode}).", needsReauth = (int)ex.StatusCode == 401 });
         }
     }
 
@@ -429,7 +433,7 @@ public class EmbyBridgeController : ControllerBase
         var userId = auth.ResolveUserId();
         if (string.IsNullOrEmpty(token) || string.IsNullOrEmpty(userId))
         {
-            return StatusCode(502, new { error = "Emby Connect did not return a usable token." });
+            return StatusCode(UpstreamFailed, new { error = "Emby Connect did not return a usable token." });
         }
 
         var c = Config;
