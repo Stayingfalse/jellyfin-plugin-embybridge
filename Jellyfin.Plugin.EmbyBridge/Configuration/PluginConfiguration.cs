@@ -50,6 +50,13 @@ public class PluginConfiguration : BasePluginConfiguration
     /// <summary>Gets or sets the local directory where .strm/.nfo/artwork are written.</summary>
     public string SyncDirectory { get; set; } = string.Empty;
 
+    /// <summary>
+    /// Gets or sets the base URL the generated .strm files point at (this Jellyfin
+    /// server's reachable address). Defaults to http://localhost:8096 when empty.
+    /// For client direct-play this should be an address the player can reach.
+    /// </summary>
+    public string StreamBaseUrl { get; set; } = string.Empty;
+
     /// <summary>Gets a value indicating whether a usable local server session exists.</summary>
     public bool IsServerLinked =>
         !string.IsNullOrEmpty(ServerUrl)

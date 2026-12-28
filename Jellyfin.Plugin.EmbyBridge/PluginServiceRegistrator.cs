@@ -14,6 +14,9 @@ public class PluginServiceRegistrator : IPluginServiceRegistrator
     public void RegisterServices(IServiceCollection serviceCollection, IServerApplicationHost applicationHost)
     {
         serviceCollection.AddHttpClient();
-        serviceCollection.AddScoped<ConnectClient>();
+
+        // Transient + stateless: safe to inject into the per-request controller and
+        // into the singleton scheduled task alike (no captive-scope problem).
+        serviceCollection.AddTransient<ConnectClient>();
     }
 }

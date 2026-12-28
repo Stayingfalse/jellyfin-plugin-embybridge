@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.Globalization;
+using System.IO;
 using System.Net;
 using System.Net.Http;
 using System.Net.Http.Headers;
@@ -196,6 +197,64 @@ public class ConnectClient
 
         var body = await SendAsync(request, "views", cancellationToken).ConfigureAwait(false);
         return Deserialize<ItemsResult<ServerView>>(body, "views").Items;
+    }
+
+    // ------------------------------------------------------------------- items
+
+    /// <summary>Fetches one page of movies from a library (ParentId), server-side filtered.</summary>
+    /// <param name="serverUrl">The target server base URL.</param>
+    /// <param name="localUserId">The local user id.</param>
+    /// <param name="accessToken">The local access token.</param>
+    /// <param name="parentId">The library (view) id.</param>
+    /// <param name="startIndex">The page offset.</param>
+    /// <param name="limit">The page size.</param>
+    /// <param name="deviceId">The stable device id.</param>
+    /// <param name="cancellationToken">A cancellation token.</param>
+    /// <returns>A page of movies plus the total record count.</returns>
+    public async Task<ItemsResult<MovieItem>> GetMoviesPageAsync(
+        string serverUrl, string localUserId, string accessToken, string parentId,
+        int startIndex, int limit, string deviceId, CancellationToken cancellationToken)
+    {
+        const string fields = "Overview,Genres,ProductionYear,ProviderIds,CommunityRating,OfficialRating,RunTimeTicks";
+        var query =
+            $"ParentId={Uri.EscapeDataString(parentId)}&Recursive=true&IncludeItemTypes=Movie"
+            + $"&Fields={fields}&StartIndex={startIndex}&Limit={limit}&SortBy=SortName"
+            + "&EnableTotalRecordCount=true&EnableImageTypes=Primary,Backdrop";
+        var url = $"{serverUrl}/emby/Users/{Uri.EscapeDataString(localUserId)}/Items?{query}";
+        using var request = new HttpRequestMessage(HttpMethod.Get, url);
+        request.Headers.TryAddWithoutValidation("X-Emby-Token", accessToken);
+        request.Headers.TryAddWithoutValidation("X-Emby-Authorization", BuildAuthorization(deviceId, accessToken));
+
+        var body = await SendAsync(request, "items", cancellationToken).ConfigureAwait(false);
+        return Deserialize<ItemsResult<MovieItem>>(body, "items");
+    }
+
+    /// <summary>Downloads an image to a file. Returns false (no throw) when absent.</summary>
+    /// <param name="absoluteUrl">The full image URL on the target server.</param>
+    /// <param name="accessToken">The local access token.</param>
+    /// <param name="deviceId">The stable device id.</param>
+    /// <param name="destFile">The destination file path.</param>
+    /// <param name="cancellationToken">A cancellation token.</param>
+    /// <returns>True when a file was written.</returns>
+    public async Task<bool> TryDownloadAsync(
+        string absoluteUrl, string accessToken, string deviceId, string destFile, CancellationToken cancellationToken)
+    {
+        using var request = new HttpRequestMessage(HttpMethod.Get, absoluteUrl);
+        request.Headers.TryAddWithoutValidation("X-Emby-Token", accessToken);
+        request.Headers.TryAddWithoutValidation("X-Emby-Authorization", BuildAuthorization(deviceId, accessToken));
+
+        var client = _httpClientFactory.CreateClient();
+        using var response = await client.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, cancellationToken)
+            .ConfigureAwait(false);
+        if (!response.IsSuccessStatusCode)
+        {
+            _logger.LogDebug("Image {Url} -> {Status}", absoluteUrl, (int)response.StatusCode);
+            return false;
+        }
+
+        await using var fs = File.Create(destFile);
+        await response.Content.CopyToAsync(fs, cancellationToken).ConfigureAwait(false);
+        return true;
     }
 
     // ----------------------------------------------------------------- helpers

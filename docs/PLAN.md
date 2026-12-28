@@ -144,10 +144,16 @@ All four steps returned HTTP 200 and matched the models:
   string, used as `ParentId`), `Name`, and `CollectionType` (movies / tvshows /
   audiobooks / …). v1 library picker can default to `CollectionType == "movies"`.
 
-Still to validate live (needs one more confirmed PIN, used efficiently — persist the
-exchanged local token in one run): the `Users/{id}/Items` movie page shape (confirm
-`ProviderIds` are populated for the `.nfo`), per-library counts, and a `Range` request
-to `{server}/emby/Videos/{id}/stream?Static=true` returning `206` (relay seeking).
+Full v1 pipeline validated live 2026-12 (same account):
+- `Users/{id}/Items` movie page returns `ProviderIds` populated with `Imdb`, `Tmdb`
+  **and** `Tvdb` → `.nfo` matching is reliable.
+- Artwork `Items/{id}/Images/Primary` and `Items/{id}/Images/Backdrop/0` both return
+  `200 image/jpeg`.
+- `Range: bytes=0-1` to `Videos/{id}/stream?Static=true` returns `206` with
+  `Content-Range` + `Accept-Ranges: bytes` → relay seeking works.
+- Movies-type library counts observed (one account): ~12.4k movies total, dominated
+  by one ~11.6k library — comfortably handled by library filtering, not the 100k+
+  originally feared (that count was TV episodes, out of v1 scope).
 
 ## Gotchas (track as we go)
 

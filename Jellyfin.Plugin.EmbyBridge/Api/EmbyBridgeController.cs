@@ -1,11 +1,13 @@
 using System;
 using System.Linq;
+using System.Net.Http;
 using System.Net.Mime;
 using System.Threading;
 using System.Threading.Tasks;
 using Jellyfin.Plugin.EmbyBridge.Configuration;
 using Jellyfin.Plugin.EmbyBridge.EmbyConnect;
 using Microsoft.AspNetCore.Authorization;
+using Microsoft.AspNetCore.Http;
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.Extensions.Logging;
 
@@ -23,16 +25,20 @@ namespace Jellyfin.Plugin.EmbyBridge.Api;
 public class EmbyBridgeController : ControllerBase
 {
     private readonly ConnectClient _connect;
+    private readonly IHttpClientFactory _httpClientFactory;
     private readonly ILogger<EmbyBridgeController> _logger;
 
     /// <summary>
     /// Initializes a new instance of the <see cref="EmbyBridgeController"/> class.
     /// </summary>
     /// <param name="connect">The Emby Connect client.</param>
+    /// <param name="httpClientFactory">The HTTP client factory (for the stream relay).</param>
     /// <param name="logger">The logger.</param>
-    public EmbyBridgeController(ConnectClient connect, ILogger<EmbyBridgeController> logger)
+    public EmbyBridgeController(
+        ConnectClient connect, IHttpClientFactory httpClientFactory, ILogger<EmbyBridgeController> logger)
     {
         _connect = connect;
+        _httpClientFactory = httpClientFactory;
         _logger = logger;
     }
 
@@ -55,6 +61,7 @@ public class EmbyBridgeController : ControllerBase
             serverName = c.ServerName,
             serverUrl = c.ServerUrl,
             syncDirectory = c.SyncDirectory,
+            streamBaseUrl = c.StreamBaseUrl,
             selectedLibraryIds = c.SelectedLibraryIds
         });
     }
@@ -257,6 +264,7 @@ public class EmbyBridgeController : ControllerBase
         var c = Config;
         c.SelectedLibraryIds = request.LibraryIds ?? Array.Empty<string>();
         c.SyncDirectory = request.SyncDirectory?.Trim() ?? string.Empty;
+        c.StreamBaseUrl = request.StreamBaseUrl?.Trim().TrimEnd('/') ?? string.Empty;
         Save();
         return Ok(new { saved = true });
     }
@@ -280,6 +288,76 @@ public class EmbyBridgeController : ControllerBase
         c.SelectedLibraryIds = Array.Empty<string>();
         Save();
         return Ok(new { signedOut = true });
+    }
+
+    // ------------------------------------------------------------ stream relay
+
+    /// <summary>
+    /// Playback relay: proxies the remote Emby original stream on demand, forwarding
+    /// Range so seeking works. Anonymous because Jellyfin's player/ffmpeg fetches the
+    /// .strm URL directly; access is gated by the stored Emby token, and the route
+    /// should be bound to localhost / a trusted network in production.
+    /// </summary>
+    /// <param name="itemId">The remote Emby item id.</param>
+    /// <param name="cancellationToken">A cancellation token.</param>
+    /// <returns>A task that completes when the response has been streamed.</returns>
+    [AllowAnonymous]
+    [HttpGet("Stream/{itemId}")]
+    public async Task Stream(string itemId, CancellationToken cancellationToken)
+    {
+        var c = Config;
+        if (!c.IsServerLinked)
+        {
+            Response.StatusCode = StatusCodes.Status503ServiceUnavailable;
+            return;
+        }
+
+        var target = $"{c.ServerUrl}/emby/Videos/{Uri.EscapeDataString(itemId)}/stream?Static=true";
+        using var upstreamRequest = new HttpRequestMessage(HttpMethod.Get, target);
+        upstreamRequest.Headers.TryAddWithoutValidation("X-Emby-Token", c.AccessToken);
+        if (Request.Headers.TryGetValue("Range", out var range) && !string.IsNullOrEmpty(range))
+        {
+            upstreamRequest.Headers.TryAddWithoutValidation("Range", range.ToString());
+        }
+
+        var client = _httpClientFactory.CreateClient();
+        using var upstream = await client
+            .SendAsync(upstreamRequest, HttpCompletionOption.ResponseHeadersRead, cancellationToken)
+            .ConfigureAwait(false);
+
+        Response.StatusCode = (int)upstream.StatusCode;
+        if (upstream.Content.Headers.ContentType is not null)
+        {
+            Response.ContentType = upstream.Content.Headers.ContentType.ToString();
+        }
+
+        if (upstream.Content.Headers.ContentLength is { } len)
+        {
+            Response.ContentLength = len;
+        }
+
+        if (upstream.Content.Headers.ContentRange is not null)
+        {
+            Response.Headers["Content-Range"] = upstream.Content.Headers.ContentRange.ToString();
+        }
+
+        if (upstream.Headers.AcceptRanges.Count > 0)
+        {
+            Response.Headers["Accept-Ranges"] = string.Join(", ", upstream.Headers.AcceptRanges);
+        }
+        else
+        {
+            Response.Headers["Accept-Ranges"] = "bytes";
+        }
+
+        try
+        {
+            await upstream.Content.CopyToAsync(Response.Body, cancellationToken).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException)
+        {
+            // Client seeked or stopped playback — normal, nothing to do.
+        }
     }
 
     // ------------------------------------------------------------------ shared
@@ -353,5 +431,8 @@ public class EmbyBridgeController : ControllerBase
 
         /// <summary>Gets or sets the local sync directory.</summary>
         public string? SyncDirectory { get; set; }
+
+        /// <summary>Gets or sets the base URL the .strm files point at.</summary>
+        public string? StreamBaseUrl { get; set; }
     }
 }

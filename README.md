@@ -11,12 +11,15 @@ remote account's existing playback access and nothing more.
 
 ## Status
 
-Early development. v1 is being built in this order:
+Early development. v1 feature-complete and validated end to end against a live
+Emby Connect account; not yet exercised inside a running Jellyfin.
 
-1. **Auth spike** — Emby Connect sign-in (PIN + username/password fallback) and the
-   per-server token exchange. ← *in progress*
-2. Library-filtered sync task (`.strm` + `.nfo` + artwork, folder-per-movie).
-3. Range-aware playback relay.
+1. **Auth** — Emby Connect sign-in (PIN + username/password fallback) and the
+   per-server token exchange. ✅ built + validated live
+2. **Library-filtered sync task** — `.strm` + `.nfo` (with IMDb/TMDb/TVDb ids) +
+   artwork, folder-per-movie, incremental. ✅ built + endpoints validated live
+3. **Range-aware playback relay** — `GET /EmbyBridge/Stream/{itemId}`. ✅ built;
+   upstream returns HTTP 206 for ranged requests
 
 See [`docs/PLAN.md`](docs/PLAN.md) for the full scope, architecture, auth flow,
 gotchas and the v2 roadmap.

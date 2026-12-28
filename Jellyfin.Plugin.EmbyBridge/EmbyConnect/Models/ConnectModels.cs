@@ -175,6 +175,54 @@ public class ServerView
     public string? CollectionType { get; set; }
 }
 
+/// <summary>A movie item from Users/{id}/Items (with the Fields requested in sync).</summary>
+public class MovieItem
+{
+    /// <summary>Gets or sets the server item id.</summary>
+    [JsonPropertyName("Id")]
+    public string? Id { get; set; }
+
+    /// <summary>Gets or sets the title.</summary>
+    [JsonPropertyName("Name")]
+    public string? Name { get; set; }
+
+    /// <summary>Gets or sets the production year.</summary>
+    [JsonPropertyName("ProductionYear")]
+    public int? ProductionYear { get; set; }
+
+    /// <summary>Gets or sets the plot/overview.</summary>
+    [JsonPropertyName("Overview")]
+    public string? Overview { get; set; }
+
+    /// <summary>Gets or sets the genres.</summary>
+    [JsonPropertyName("Genres")]
+    public List<string> Genres { get; set; } = new();
+
+    /// <summary>Gets or sets the external provider ids (Imdb, Tmdb, Tvdb, …).</summary>
+    [JsonPropertyName("ProviderIds")]
+    public Dictionary<string, string> ProviderIds { get; set; } = new();
+
+    /// <summary>Gets or sets the community rating.</summary>
+    [JsonPropertyName("CommunityRating")]
+    public double? CommunityRating { get; set; }
+
+    /// <summary>Gets or sets the official (content) rating.</summary>
+    [JsonPropertyName("OfficialRating")]
+    public string? OfficialRating { get; set; }
+
+    /// <summary>Gets or sets the runtime in ticks (100ns units).</summary>
+    [JsonPropertyName("RunTimeTicks")]
+    public long? RunTimeTicks { get; set; }
+
+    /// <summary>Gets or sets the image tags (presence of "Primary" means a poster exists).</summary>
+    [JsonPropertyName("ImageTags")]
+    public Dictionary<string, string> ImageTags { get; set; } = new();
+
+    /// <summary>Gets or sets the backdrop image tags (non-empty means a fanart exists).</summary>
+    [JsonPropertyName("BackdropImageTags")]
+    public List<string> BackdropImageTags { get; set; } = new();
+}
+
 /// <summary>A paged items envelope (from Users/{id}/Items and Users/{id}/Views).</summary>
 /// <typeparam name="T">The item type.</typeparam>
 public class ItemsResult<T>

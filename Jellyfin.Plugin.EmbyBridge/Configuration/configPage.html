@@ -73,9 +73,16 @@
                 <div class="inputContainer" style="margin-top:1em;">
                     <input is="emby-input" type="text" id="ebSyncDir" label="Local sync directory (where .strm/.nfo/artwork are written)" />
                 </div>
+                <div class="inputContainer">
+                    <input is="emby-input" type="text" id="ebStreamBase" label="Stream base URL (this Jellyfin's reachable address; blank = http://localhost:8096)" />
+                </div>
                 <button is="emby-button" type="button" id="ebSaveLibs" class="raised button-submit block">
                     <span>Save</span>
                 </button>
+                <p style="opacity:.7;margin-top:.75em;">
+                    After saving, run <strong>Dashboard &rarr; Scheduled Tasks &rarr; &ldquo;Emby Bridge: Sync libraries&rdquo;</strong>,
+                    then add the sync directory as a Jellyfin <em>Movies</em> library set to prefer local metadata/images.
+                </p>
             </div>
 
             <div style="margin-top:2em;">
@@ -129,6 +136,7 @@
                 $('#ebSignOut').style.display = (s.connectLinked || s.serverLinked) ? 'inline-flex' : 'none';
                 if (s.serverLinked) {
                     if (s.syncDirectory) { $('#ebSyncDir').value = s.syncDirectory; }
+                    if (s.streamBaseUrl) { $('#ebStreamBase').value = s.streamBaseUrl; }
                     loadLibraries();
                 }
             }
@@ -249,7 +257,7 @@
                 clearError();
                 var ids = Array.prototype.slice.call(page.querySelectorAll('.ebLib:checked')).map(function (c) { return c.value; });
                 Dashboard.showLoadingMsg();
-                api('POST', 'Libraries', { LibraryIds: ids, SyncDirectory: $('#ebSyncDir').value }).then(function () {
+                api('POST', 'Libraries', { LibraryIds: ids, SyncDirectory: $('#ebSyncDir').value, StreamBaseUrl: $('#ebStreamBase').value }).then(function () {
                     Dashboard.hideLoadingMsg();
                     Dashboard.alert('Saved.');
                 }).catch(function (e) {
