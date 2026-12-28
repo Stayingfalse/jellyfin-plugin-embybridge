@@ -19,6 +19,13 @@ public class ConnectAuthResult
     [JsonPropertyName("ConnectAccessToken")]
     public string? ConnectAccessToken { get; set; }
 
+    /// <summary>
+    /// Gets or sets the user id under the <c>UserId</c> key. This is the shape the
+    /// live <c>/service/pin/authenticate</c> returns: <c>{ "UserId", "AccessToken" }</c>.
+    /// </summary>
+    [JsonPropertyName("UserId")]
+    public string? UserId { get; set; }
+
     /// <summary>Gets or sets the user id under the <c>ConnectUserId</c> key.</summary>
     [JsonPropertyName("ConnectUserId")]
     public string? ConnectUserId { get; set; }
@@ -33,10 +40,20 @@ public class ConnectAuthResult
 
     /// <summary>Resolves the Connect user id from whichever key is present.</summary>
     /// <returns>The user id, or an empty string.</returns>
-    public string ResolveUserId() => FirstNonEmpty(ConnectUserId, User?.Id);
+    public string ResolveUserId() => FirstNonEmpty(UserId, ConnectUserId, User?.Id);
 
-    private static string FirstNonEmpty(string? a, string? b)
-        => !string.IsNullOrEmpty(a) ? a! : (b ?? string.Empty);
+    private static string FirstNonEmpty(params string?[] values)
+    {
+        foreach (var v in values)
+        {
+            if (!string.IsNullOrEmpty(v))
+            {
+                return v!;
+            }
+        }
+
+        return string.Empty;
+    }
 }
 
 /// <summary>A nested Emby Connect user object.</summary>

@@ -117,16 +117,18 @@ Probed `connect.emby.media` directly (no credentials needed for create/poll):
 2. Show `Pin`; user confirms at `https://emby.media/pin`.
 3. Poll `GET https://connect.emby.media/service/pin?deviceId={DeviceId}&pin={Pin}`
    → same object; `AccessToken` is `"none"` until confirmed. **Verified.**
-4. When confirmed: `POST https://connect.emby.media/service/pin/authenticate`
-   body `{ deviceId, pin }` → Connect token + user id.
-   - `/service/pin/exchange` **does not exist (404)** — earlier guess, now removed.
-   - `/service/pin/authenticate` **exists** (returns 400 only when params are missing).
+4. When confirmed, the poll response's `AccessToken` is populated (32-char token).
+   To also get the user id: `POST https://connect.emby.media/service/pin/authenticate`
+   body `{ deviceId, pin }` → **`{ "UserId": "302673", "AccessToken": "<32 chars>" }`**. **Verified with a real confirmed PIN.**
+   - The user id field is **`UserId`** (not `ConnectUserId`, not `User.Id`).
+   - `/service/pin/exchange` **does not exist (404)**.
+   - **A PIN is single-use/short-lived:** after `authenticate`, polling it returns 404.
+     So: poll until `IsConfirmed`, then `authenticate` exactly once.
 
-**Remaining unknown (needs one real confirmed PIN):** the exact field the token +
-`ConnectUserId` come back under from `/pin/authenticate`. The client handles both
-shapes (`ConnectAccessToken`/`AccessToken`, `ConnectUserId`/`User.Id`) and logs the
-raw body at debug. If `/pin/authenticate` ever omits the user id, fall back to
-`GET /service/user` with the token (confirmed to exist — 401 without a valid token).
+This closes the PIN unknowns. `ConnectAuthResult` resolves the id from `UserId`,
+`ConnectUserId`, or `User.Id` (in that order) and the token from `AccessToken` or
+`ConnectAccessToken`, so the password path (which uses the other shapes) still works.
+`GET /service/user` with the token also exists (401 without one) as a fallback.
 
 ## Gotchas (track as we go)
 
