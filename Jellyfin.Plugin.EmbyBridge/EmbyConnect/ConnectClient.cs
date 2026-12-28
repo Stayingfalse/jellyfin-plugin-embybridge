@@ -211,6 +211,7 @@ public class ConnectClient
     /// <param name="parentId">The library (view) id.</param>
     /// <param name="includeItemTypes">Comma-separated item types, e.g. "Movie", "Series", "Episode".</param>
     /// <param name="fields">Comma-separated extra Fields to request (may be empty).</param>
+    /// <param name="filter">Further query parameters (may be empty).</param>
     /// <param name="startIndex">The page offset.</param>
     /// <param name="limit">The page size (0 counts only).</param>
     /// <param name="deviceId">The stable device id.</param>
@@ -218,15 +219,25 @@ public class ConnectClient
     /// <returns>A page of items plus the total record count.</returns>
     public async Task<ItemsResult<T>> GetItemsPageAsync<T>(
         string serverUrl, string localUserId, string accessToken, string parentId,
-        string includeItemTypes, string fields, int startIndex, int limit, string deviceId,
+        string includeItemTypes, string fields, string filter, int startIndex, int limit, string deviceId,
         CancellationToken cancellationToken)
     {
         var query =
-            $"ParentId={Uri.EscapeDataString(parentId)}&Recursive=true&IncludeItemTypes={includeItemTypes}"
+            $"Recursive=true&IncludeItemTypes={includeItemTypes}"
             + $"&StartIndex={startIndex}&Limit={limit}&SortBy=SortName&EnableTotalRecordCount=true";
+        if (!string.IsNullOrEmpty(parentId))
+        {
+            query += $"&ParentId={Uri.EscapeDataString(parentId)}";
+        }
+
         if (!string.IsNullOrEmpty(fields))
         {
             query += $"&Fields={fields}";
+        }
+
+        if (!string.IsNullOrEmpty(filter))
+        {
+            query += $"&{filter}";
         }
 
         var url = $"{serverUrl}/emby/Users/{Uri.EscapeDataString(localUserId)}/Items?{query}";

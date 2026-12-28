@@ -68,7 +68,23 @@
 
             <!-- ============ LIBRARIES ============ -->
             <div id="ebLibraries" style="display:none;">
-                <h3>3. Libraries to bridge</h3>
+                <h3>Sync</h3>
+                <div id="ebSync" style="margin:0 0 1em;padding:.75em 1em;border-radius:6px;background:rgba(0,0,0,.15);line-height:1.6;"></div>
+                <button is="emby-button" type="button" id="ebSyncNow" class="raised button-submit">
+                    <span>Sync now</span>
+                </button>
+                <button is="emby-button" type="button" id="ebSyncFull" class="raised">
+                    <span>Check everything</span>
+                </button>
+                <button is="emby-button" type="button" id="ebSyncRemove" class="raised" style="display:none;">
+                    <span>Remove the missing titles</span>
+                </button>
+                <p style="opacity:.7;margin-top:.75em;">
+                    A sync fetches what changed on Emby. Everything is compared about once a week, which also
+                    removes titles that are gone from Emby.
+                </p>
+
+                <h3>Libraries to bridge</h3>
                 <div id="ebLibraryList"></div>
                 <div class="inputContainer" style="margin-top:1em;">
                     <input is="emby-input" type="text" id="ebSyncDir" label="Local sync directory (where .strm/.nfo/artwork are written)" />
@@ -88,7 +104,7 @@
                     <span>Save</span>
                 </button>
                 <p style="opacity:.7;margin-top:.75em;">
-                    After saving, run <strong>Dashboard &rarr; Scheduled Tasks &rarr; &ldquo;Emby Bridge: Sync libraries&rdquo;</strong>,
+                    After saving, press <strong>Sync now</strong>,
                     then add two Jellyfin libraries: a <em>Movies</em> library on the <code>Movies</code> subfolder of the
                     sync directory (set to prefer local metadata/images) and a <em>Shows</em> library on its <code>Shows</code> subfolder.
                     Signing out makes the existing links stop working until the next sync.
@@ -109,6 +125,8 @@
             var PLUGIN_ID = 'c1be769a-cb4a-4943-bf07-34785f6632ad';
             var page = document.querySelector('#embyBridgeConfigPage');
             var pollTimer = null;
+            var syncTimer = null;
+            var syncData = null;
 
             function $(sel) { return page.querySelector(sel); }
             function url(path) { return ApiClient.getUrl('EmbyBridge/' + path); }
@@ -154,7 +172,60 @@
                     $('#ebDetails').checked = s.useEmbyFileDetails;
                     $('#ebAudio').checked = s.preferCompatibleAudio;
                     loadLibraries();
+                    refreshSync();
                 }
+            }
+
+            // Built from text nodes: titles come from the Emby server.
+            function renderSync(s) {
+                syncData = s;
+                var box = $('#ebSync');
+                box.textContent = '';
+                function line(text) {
+                    var el = document.createElement('div');
+                    el.textContent = text;
+                    box.appendChild(el);
+                }
+                function count(n, one, many) { return n.toLocaleString() + ' ' + (n === 1 ? one : many); }
+
+                line(s.embyAnswers ? 'Emby is answering.' : 'Emby is not answering right now.');
+                if (s.running) { line('Syncing now: ' + Math.floor(s.progress || 0) + '%'); }
+                var r = s.lastRun;
+                if (!r) {
+                    line('No sync has finished yet with this version.');
+                } else {
+                    line((r.succeeded ? 'Last sync: ' : 'Last sync did not finish: ') + new Date(r.finished).toLocaleString()
+                        + (r.full ? ' (checked everything)' : ''));
+                    line(count(r.added, 'title', 'titles') + ' added, ' + r.updated.toLocaleString() + ' updated, '
+                        + r.removed.toLocaleString() + ' removed, ' + count(r.images, 'picture', 'pictures') + ' fetched');
+                    if (r.addedNames.length) {
+                        line('New: ' + r.addedNames.join(', ') + (r.added > r.addedNames.length ? ', and more' : ''));
+                    }
+                    if (r.failed) { line(count(r.failed, 'title', 'titles') + ' could not be written; see the Jellyfin log.'); }
+                    if (r.imagesFailed) { line(count(r.imagesFailed, 'picture', 'pictures') + ' could not be fetched; the next full check tries again.'); }
+                    if (r.message) { line(r.message); }
+                    if (r.heldBack) { line(count(r.heldBack, 'film or episode is', 'films and episodes are') + ' missing from Emby.'); }
+                }
+                if (s.waitingForJellyfin && !s.running) {
+                    line(count(s.waitingForJellyfin, 'title', 'titles') + ' will appear after the next sync or library scan.');
+                }
+                $('#ebSyncNow').disabled = $('#ebSyncFull').disabled = s.running;
+                $('#ebSyncRemove').style.display = r && r.heldBack && !s.running ? '' : 'none';
+            }
+
+            function refreshSync() {
+                clearTimeout(syncTimer);
+                return api('GET', 'Sync').then(function (s) {
+                    renderSync(s);
+                    if (s.running && page.offsetParent !== null) { syncTimer = setTimeout(refreshSync, 3000); }
+                }).catch(function () { $('#ebSync').textContent = 'Could not read the sync status.'; });
+            }
+
+            function startSync(options) {
+                clearError();
+                api('POST', 'Sync', options).then(function () { setTimeout(refreshSync, 1000); }).catch(function (e) {
+                    showError(parseError(e) || 'Could not start the sync.');
+                });
             }
 
             function renderServers(servers) {
@@ -265,6 +336,17 @@
                     showError(parseError(e) || 'Could not link that server.');
                 });
             });
+
+            // Sync
+            $('#ebSyncNow').addEventListener('click', function () { startSync({}); });
+            $('#ebSyncFull').addEventListener('click', function () { startSync({ Full: true }); });
+            $('#ebSyncRemove').addEventListener('click', function () {
+                var n = syncData.lastRun.heldBack.toLocaleString();
+                Dashboard.confirm(n + ' films and episodes are missing from Emby. Remove them from Jellyfin too?', 'Remove missing titles', function (yes) {
+                    if (yes) { startSync({ AllowRemovals: true }); }
+                });
+            });
+            page.addEventListener('viewhide', function () { clearTimeout(syncTimer); });
 
             // Save libraries
             $('#ebSaveLibs').addEventListener('click', function () {

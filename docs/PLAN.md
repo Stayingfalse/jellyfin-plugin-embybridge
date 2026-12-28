@@ -108,8 +108,9 @@ Jellyfin.Plugin.EmbyBridge/
 ├── Playback/                       # file details, subtitles, message videos, stream relay
 ├── Api/
 │   └── EmbyBridgeController.cs      # config-page actions (+ Stream relay, later)
-└── ScheduledTasks/
-    └── LibrarySyncTask.cs           # (v1 step 2 — added after auth spike)
+├── ScheduledTasks/
+│   └── LibrarySyncTask.cs           # writes the catalogue, removes what is gone
+└── Sync/                           # state between runs, updates of single titles in Jellyfin
 build.yaml                          # plugin manifest (targetAbi)
 ```
 
@@ -211,15 +212,22 @@ Full v1 pipeline validated live 2026-12 (same account):
 - **Stream positions matter:** ffmpeg selects streams by position, so Emby's list is used only when
   it is gapless and there is a single version. Otherwise Jellyfin inspects the file (`StreamMapper`).
 
+- **Changes only (1.4):** `MinDateLastSaved` selects them. It is not trusted: each library's growth
+  must be covered by listed items that had no file, or the run turns into a full one. Per Emby id,
+  `{data}/embybridge/files.json.gz` holds the file, which is how renames are recognised.
+- **Single-title updates (1.4):** `LibraryUpdater` does for one title what `Folder` does for each new
+  child in a scan. `ILibraryMonitor` is unsuitable: changes to neighbouring folders become a refresh
+  of their parent, the whole library. Removals go first so that the new title inherits watched status.
+  More than 1000 titles, or a run that was killed, leads to a normal library scan.
+
 ## v2 roadmap (still playback-only)
 - Richer metadata/artwork edge cases; items lacking ProviderIds; optional per-episode
   `.nfo`/thumbnails for smaller TV libraries.
-- **Stale `.strm` cleanup / delta sync** when titles/episodes disappear from Emby.
 - Hardened auth: auto re-exchange, clear "reconnect" state on config page, backoff.
 - Multi-server selection + per-server libraries.
-- Fetch only what changed since the last sync, with a weekly full pass.
 - Picture-based subtitles (PGS) without reading the whole video.
-- Installable plugin repo (zipped package + manifest served from a URL).
+- Installable plugin repo (zipped package + manifest served from a URL). Jellyfin fetches it
+  without credentials, so it needs a public address.
 
 ## Build & deploy handoff
 - Build: `dotnet publish -c Release` → `Jellyfin.Plugin.EmbyBridge.dll` (the deliverable).

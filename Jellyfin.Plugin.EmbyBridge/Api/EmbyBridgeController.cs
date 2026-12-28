@@ -9,6 +9,9 @@ using Jellyfin.Plugin.EmbyBridge.Configuration;
 using Jellyfin.Plugin.EmbyBridge.EmbyConnect;
 using Jellyfin.Plugin.EmbyBridge.EmbyConnect.Models;
 using Jellyfin.Plugin.EmbyBridge.Playback;
+using Jellyfin.Plugin.EmbyBridge.ScheduledTasks;
+using Jellyfin.Plugin.EmbyBridge.Sync;
+using MediaBrowser.Model.Tasks;
 using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Http;
 using Microsoft.AspNetCore.Mvc;
@@ -34,6 +37,8 @@ public class EmbyBridgeController : ControllerBase
     private readonly ConnectClient _connect;
     private readonly EmbySession _session;
     private readonly StreamRelay _relay;
+    private readonly SyncStore _store;
+    private readonly ITaskManager _tasks;
     private readonly ILogger<EmbyBridgeController> _logger;
 
     /// <summary>
@@ -42,16 +47,22 @@ public class EmbyBridgeController : ControllerBase
     /// <param name="connect">The Emby Connect client.</param>
     /// <param name="session">Renews the Emby session when its token is rejected.</param>
     /// <param name="relay">Passes videos on to players.</param>
+    /// <param name="store">Holds the outcome of the last sync.</param>
+    /// <param name="tasks">Jellyfin's scheduled tasks.</param>
     /// <param name="logger">The logger.</param>
     public EmbyBridgeController(
         ConnectClient connect,
         EmbySession session,
         StreamRelay relay,
+        SyncStore store,
+        ITaskManager tasks,
         ILogger<EmbyBridgeController> logger)
     {
         _connect = connect;
         _session = session;
         _relay = relay;
+        _store = store;
+        _tasks = tasks;
         _logger = logger;
     }
 
@@ -79,6 +90,56 @@ public class EmbyBridgeController : ControllerBase
             useEmbyFileDetails = c.UseEmbyFileDetails,
             preferCompatibleAudio = c.PreferCompatibleAudio
         });
+    }
+
+    /// <summary>Gets whether Emby answers, and how the last sync went.</summary>
+    /// <returns>The sync status.</returns>
+    [HttpGet("Sync")]
+    public async Task<ActionResult<object>> GetSync()
+    {
+        var c = Config;
+        var state = _store.Load();
+        var worker = _tasks.ScheduledTasks.FirstOrDefault(x => x.ScheduledTask is LibrarySyncTask);
+        return Ok(new
+        {
+            embyAnswers = c.IsServerLinked && await _connect.IsEmbyAsync(c.ServerUrl, TimeSpan.FromSeconds(4)).ConfigureAwait(false),
+            running = worker is not null && worker.State != TaskState.Idle,
+            progress = worker?.CurrentProgress,
+            lastFullCheck = state.LastFullCheck,
+            waitingForJellyfin = state.PendingTitles.Count,
+            lastRun = state.LastRun is not { } run ? null : new
+            {
+                started = run.Started,
+                finished = run.Finished,
+                full = run.Full,
+                succeeded = run.Succeeded,
+                message = run.Message,
+                added = run.Added,
+                updated = run.Updated,
+                removed = run.Removed,
+                heldBack = run.HeldBack,
+                failed = run.Failed,
+                images = run.Images,
+                imagesFailed = run.ImagesFailed,
+                addedNames = run.AddedNames
+            }
+        });
+    }
+
+    /// <summary>Starts a sync, unless one is running.</summary>
+    /// <param name="request">What to do beyond the usual.</param>
+    /// <returns>Whether it started.</returns>
+    [HttpPost("Sync")]
+    public ActionResult<object> StartSync([FromBody] StartSyncRequest request)
+    {
+        if (_tasks.ScheduledTasks.Any(x => x.ScheduledTask is LibrarySyncTask && x.State != TaskState.Idle))
+        {
+            return Conflict(new { error = "A sync is already running." });
+        }
+
+        _store.Ask(new SyncRequest(request?.Full == true, request?.AllowRemovals == true));
+        _tasks.QueueIfNotRunning<LibrarySyncTask>();
+        return Ok(new { started = true });
     }
 
     // ------------------------------------------------------- password sign-in
@@ -416,7 +477,17 @@ public class EmbyBridgeController : ControllerBase
         public bool PreferRemote { get; set; } = true;
     }
 
-    /// <summary>Save-libraries request body.</summary>
+    /// <summary>Request body for starting a sync.</summary>
+    public class StartSyncRequest
+    {
+        /// <summary>Gets or sets a value indicating whether to compare everything.</summary>
+        public bool Full { get; set; }
+
+        /// <summary>Gets or sets a value indicating whether to remove vanished titles however many there are.</summary>
+        public bool AllowRemovals { get; set; }
+    }
+
+    /// <summary>Request body for saving the library selection.</summary>
     public class SaveLibrariesRequest
     {
         /// <summary>Gets or sets the selected library ids.</summary>

@@ -2,6 +2,7 @@ using System;
 using System.Linq;
 using Jellyfin.Plugin.EmbyBridge.EmbyConnect;
 using Jellyfin.Plugin.EmbyBridge.Playback;
+using Jellyfin.Plugin.EmbyBridge.Sync;
 using MediaBrowser.Controller;
 using MediaBrowser.Controller.Library;
 using MediaBrowser.Controller.MediaEncoding;
@@ -27,6 +28,8 @@ public class PluginServiceRegistrator : IPluginServiceRegistrator
         // Singleton: its lock is what keeps token renewals to one at a time.
         serviceCollection.AddSingleton<EmbySession>();
 
+        serviceCollection.AddSingleton<SyncStore>();
+        serviceCollection.AddSingleton<LibraryUpdater>();
         serviceCollection.AddHttpContextAccessor();
         serviceCollection.AddSingleton<StreamRelay>();
         serviceCollection.AddSingleton<PlaybackNotices>();

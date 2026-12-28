@@ -53,7 +53,7 @@ mapped config volume) and copy **only** these two files into it:
 
 Restart Jellyfin. The plugin appears under **Dashboard → Plugins → Emby Bridge**;
 its config page drives Emby Connect sign-in, server + library selection, and the
-sync runs from **Dashboard → Scheduled Tasks → "Emby Bridge: Sync libraries"**.
+sync runs daily, or with **Sync now** on that page.
 
 Then add **two** Jellyfin libraries: a *Movies* library on the `Movies` subfolder of the
 sync directory and a *Shows* library on its `Shows` subfolder.
@@ -63,6 +63,19 @@ sync directory and a *Shows* library on its `Shows` subfolder.
 A sync writes links and metadata for everything first, then fetches artwork as screen-sized
 copies, a few at a time. Titles can be played as soon as Jellyfin has scanned them, before
 their artwork arrives. An interrupted sync carries on where it left off.
+
+After that, a sync fetches only what changed on Emby and updates just those titles in Jellyfin,
+which takes seconds. Library scans are then only needed for your other libraries, so an hourly
+scan can be set to daily or weekly. About once a week the sync compares everything, which also:
+
+- removes titles that are gone from Emby. Each one is looked up on Emby first, and if more than
+  25 files and a tenth of the library would go at once, they are kept until you confirm on the
+  plugin page;
+- finds anything Emby's list of changes missed. A sync also checks this itself by comparing the
+  number of titles, and checks everything if they do not add up.
+
+A renamed title is moved, with its watched status. Titles from a library you deselect are kept.
+The plugin page shows the last sync and has buttons to start one or to check everything.
 
 Series and episode details come from Emby too, so both libraries can have internet metadata
 providers switched off, which keeps scans of large libraries fast. Leave chapter image and

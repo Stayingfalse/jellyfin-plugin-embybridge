@@ -5,6 +5,7 @@ using System.IO;
 using System.Linq;
 using System.Net;
 using System.Net.Http;
+using System.Security.Cryptography;
 using System.Text;
 using System.Threading;
 using System.Threading.Tasks;
@@ -12,6 +13,7 @@ using System.Xml.Linq;
 using Jellyfin.Plugin.EmbyBridge.Configuration;
 using Jellyfin.Plugin.EmbyBridge.EmbyConnect;
 using Jellyfin.Plugin.EmbyBridge.EmbyConnect.Models;
+using Jellyfin.Plugin.EmbyBridge.Sync;
 using MediaBrowser.Model.Tasks;
 using Microsoft.Extensions.Logging;
 
@@ -21,9 +23,9 @@ namespace Jellyfin.Plugin.EmbyBridge.ScheduledTasks;
 /// Writes a playback-only catalogue for the selected remote Emby libraries.
 /// Movies: folder-per-movie (.strm + movie.nfo + artwork). TV: series folders with a
 /// tvshow.nfo (provider ids) and SxxEyy .strm files per episode — lean, no per-episode
-/// .nfo or artwork (Jellyfin scrapes episode detail from the ids). Incremental and
-/// paced. No media is downloaded. Movies and TV go to separate subfolders, because a
-/// Jellyfin library only recognises one of the two. Links and metadata for everything are
+/// artwork. Most runs fetch only what changed on Emby; about once a week everything is
+/// compared, which also removes what is gone. No media is downloaded. Movies and TV go to
+/// separate subfolders, because a Jellyfin library only recognises one of the two. Links and metadata for everything are
 /// written first, so all titles are playable early; artwork, the slow part, follows.
 /// </summary>
 public class LibrarySyncTask : IScheduledTask
@@ -44,11 +46,34 @@ public class LibrarySyncTask : IScheduledTask
     private const string PosterQuery = "Images/Primary?maxWidth=500&quality=85&format=jpg";
     private const string FanartQuery = "Images/Backdrop/0?maxWidth=1280&quality=80&format=jpg";
 
+    private const string EpisodeFields = "Overview,PremiereDate";
+
+    // Raise when the files are written differently, so that the next sync checks them all.
+    private const string FilesVersion = "1";
+
+    private const int IdBatch = 100;
+    private const int NamesShown = 12;
+
+    // More vanished files than this, and than a tenth of the library, need a confirmation.
+    private const int RemovalFloor = 25;
+    private const int RemovalShare = 10;
+
+    // Every so often everything is compared: that finds removals, and anything missed.
+    private static readonly TimeSpan FullCheckInterval = TimeSpan.FromDays(6.5);
+
+    // Fetched again each time, in case the clocks differ or Emby saves late.
+    private static readonly TimeSpan Overlap = TimeSpan.FromDays(1);
+
+    private static readonly HashSet<string> OwnFiles =
+        new(StringComparer.Ordinal) { "movie.nfo", "tvshow.nfo", "poster.jpg", "fanart.jpg" };
+
     private const string MetadataFields =
         "Overview,Genres,ProductionYear,ProviderIds,CommunityRating,OfficialRating,RunTimeTicks";
 
     private readonly ConnectClient _connect;
     private readonly EmbySession _session;
+    private readonly SyncStore _store;
+    private readonly LibraryUpdater _updater;
     private readonly ILogger<LibrarySyncTask> _logger;
 
     /// <summary>
@@ -56,9 +81,14 @@ public class LibrarySyncTask : IScheduledTask
     /// </summary>
     /// <param name="connect">The Emby Connect client.</param>
     /// <param name="session">Renews the Emby session when its token is rejected.</param>
+    /// <param name="store">Keeps what is remembered between runs.</param>
+    /// <param name="updater">Tells Jellyfin about changed titles.</param>
     /// <param name="logger">The logger.</param>
-    public LibrarySyncTask(ConnectClient connect, EmbySession session, ILogger<LibrarySyncTask> logger)
+    public LibrarySyncTask(
+        ConnectClient connect, EmbySession session, SyncStore store, LibraryUpdater updater, ILogger<LibrarySyncTask> logger)
     {
+        _store = store;
+        _updater = updater;
         _connect = connect;
         _session = session;
         _logger = logger;
@@ -89,22 +119,15 @@ public class LibrarySyncTask : IScheduledTask
     /// <inheritdoc />
     public async Task ExecuteAsync(IProgress<double> progress, CancellationToken cancellationToken)
     {
+        var request = _store.TakeRequest();
         var c = Plugin.Instance!.Configuration;
-        if (!c.IsServerLinked)
+        var problem = !c.IsServerLinked ? "no server linked"
+            : string.IsNullOrWhiteSpace(c.SyncDirectory) ? "no sync directory configured"
+            : c.SelectedLibraryIds is null || c.SelectedLibraryIds.Length == 0 ? "no libraries selected"
+            : null;
+        if (problem is not null)
         {
-            _logger.LogWarning("Emby Bridge: no server linked; skipping sync.");
-            return;
-        }
-
-        if (string.IsNullOrWhiteSpace(c.SyncDirectory))
-        {
-            _logger.LogWarning("Emby Bridge: no sync directory configured; skipping sync.");
-            return;
-        }
-
-        if (c.SelectedLibraryIds is null || c.SelectedLibraryIds.Length == 0)
-        {
-            _logger.LogWarning("Emby Bridge: no libraries selected; skipping sync.");
+            _logger.LogWarning("Emby Bridge: {Problem}; skipping sync.", problem);
             return;
         }
 
@@ -113,99 +136,211 @@ public class LibrarySyncTask : IScheduledTask
             ? "http://localhost:8096"
             : c.StreamBaseUrl.TrimEnd('/');
 
-        // Map each selected library to its collection type (movies vs tvshows).
-        var views = await GetViewsWithReauth(c, cancellationToken).ConfigureAwait(false);
-        var typeById = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
-        var nameById = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
-        foreach (var v in views)
+        var state = _store.Load();
+        var interrupted = state.InProgress;
+        var fingerprint = Fingerprint(c, baseUrl);
+        var run = new SyncRun(c, baseUrl, progress) { Full = request.Full || request.AllowRemovals, Files = _store.LoadFiles() };
+        if (state.SyncedUpTo is null
+            || state.LastFullCheck is null
+            || run.Report.Started - state.LastFullCheck > FullCheckInterval
+            || run.Files.Count == 0
+            || state.Fingerprint != fingerprint)
         {
-            if (!string.IsNullOrEmpty(v.Id))
-            {
-                typeById[v.Id!] = v.CollectionType ?? string.Empty;
-                nameById[v.Id!] = v.Name ?? v.Id!;
-            }
+            run.Full = true;
         }
 
-        var run = new SyncRun(c, baseUrl, progress);
-        foreach (var lib in c.SelectedLibraryIds)
+        state.InProgress = true;
+        _store.Save(state);
+        using var hold = _updater.HoldMonitor(c.SyncDirectory);
+        try
         {
-            var name = nameById.GetValueOrDefault(lib, lib);
-            if (IsTv(typeById, lib))
+            var counts = await SyncCatalogueAsync(run, state, cancellationToken).ConfigureAwait(false);
+            if (run.Full)
             {
-                var series = await CountAsync(c, lib, "Series", cancellationToken).ConfigureAwait(false);
-                var episodes = await CountAsync(c, lib, "Episode", cancellationToken).ConfigureAwait(false);
-                run.Total += series + episodes;
-                _logger.LogInformation(
-                    "Emby Bridge: library {Name} has {Series} series, {Episodes} episodes.", name, series, episodes);
+                await RemoveVanishedAsync(run, request.AllowRemovals, cancellationToken).ConfigureAwait(false);
             }
-            else
+
+            if (run.Full && run.Complete)
             {
-                var movies = await CountAsync(c, lib, "Movie", cancellationToken).ConfigureAwait(false);
-                run.Total += movies;
-                _logger.LogInformation("Emby Bridge: library {Name} has {Movies} movies.", name, movies);
+                foreach (var id in run.Files.Keys.Where(x => !run.ClaimedIds.Contains(x)).ToList())
+                {
+                    run.Files.Remove(id);
+                }
             }
+
+            _logger.LogInformation(
+                "Emby Bridge: links and metadata done ({Kind}): {Added} added, {Updated} updated, {Removed} removed, {Processed} processed. {Artwork} images to fetch.",
+                run.Full ? "everything" : "changes", run.Report.Added, run.Report.Updated, run.Report.Removed, run.Processed, run.Artwork.Count);
+
+            var gaveUp = await FetchArtworkAsync(run, cancellationToken).ConfigureAwait(false);
+
+            _store.SaveFiles(run.Files);
+
+            // Only now: a run that stops earlier leaves the same changes for the next one.
+            state.SyncedUpTo = run.Report.Started;
+            state.Counts = counts;
+            state.Fingerprint = fingerprint;
+            state.LastFullCheck = gaveUp || !run.Complete ? null : run.Full ? run.Report.Started : state.LastFullCheck;
+            run.Report.Succeeded = true;
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            run.Report.Message = "Stopped before it finished. The next sync carries on.";
+            throw;
+        }
+        catch (Exception ex)
+        {
+            run.Report.Message = $"Stopped by an error: {ex.Message}";
+            throw;
+        }
+        finally
+        {
+            state.PendingTitles = state.PendingTitles.Union(run.Changed, StringComparer.Ordinal).ToList();
+            state.InProgress = interrupted; // the next run still has to make up for the lost list
+            Finish(run, state);
         }
 
-        foreach (var lib in c.SelectedLibraryIds)
-        {
-            cancellationToken.ThrowIfCancellationRequested();
-            if (IsTv(typeById, lib))
-            {
-                await SyncTvLibraryAsync(run, lib, cancellationToken).ConfigureAwait(false);
-            }
-            else
-            {
-                await ForEachItemAsync<MovieItem>(
-                    run, lib, "Movie", MetadataFields, m => WriteMovieAsync(run, m, cancellationToken), cancellationToken)
-                    .ConfigureAwait(false);
-            }
-        }
-
-        _logger.LogInformation(
-            "Emby Bridge: links and metadata done: {Written} written, {Skipped} skipped, {Processed} processed. {Artwork} images to fetch.",
-            run.Written, run.Processed - run.Written, run.Processed, run.Artwork.Count);
-
-        var fetched = await FetchArtworkAsync(run, cancellationToken).ConfigureAwait(false);
-
+        await _updater.ApplyAsync(c.SyncDirectory, state.PendingTitles, interrupted, cancellationToken).ConfigureAwait(false);
+        state.InProgress = false;
+        Finish(run, state);
         progress.Report(100);
         _logger.LogInformation(
-            "Emby Bridge sync complete: {Written} written, {Skipped} skipped, {Processed} processed, {Fetched} images fetched.",
-            run.Written, run.Processed - run.Written, run.Processed, fetched);
+            "Emby Bridge sync complete: {Added} added, {Updated} updated, {Removed} removed, {Failed} failed, {Fetched} images fetched.",
+            run.Report.Added, run.Report.Updated, run.Report.Removed, run.Report.Failed, run.Report.Images);
     }
 
-    private static bool IsTv(IReadOnlyDictionary<string, string> typeById, string lib)
-        => typeById.TryGetValue(lib, out var t) && string.Equals(t, "tvshows", StringComparison.OrdinalIgnoreCase);
+    private void Finish(SyncRun run, SyncState state)
+    {
+        run.Report.Finished = DateTime.UtcNow;
+        run.Report.Full = run.Full;
+        state.LastRun = run.Report;
+        _store.Save(state);
+    }
+
+    /// <summary>A change to any of these means the files on disk no longer match.</summary>
+    private static string Fingerprint(PluginConfiguration c, string baseUrl)
+        => Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(string.Join(
+            '\n', FilesVersion, StreamLink.Build(baseUrl, string.Empty), c.ServerSystemId, c.SyncDirectory, string.Join(',', c.SelectedLibraryIds.Order())))));
+
+    /// <summary>Writes links and metadata for everything, or for what changed since the last run.</summary>
+    /// <returns>How many items Emby has now.</returns>
+    private async Task<Dictionary<string, int>> SyncCatalogueAsync(SyncRun run, SyncState state, CancellationToken ct)
+    {
+        var views = await GetViewsWithReauth(run.Config, ct).ConfigureAwait(false);
+        var libraries = new List<(string Id, string Type)>();
+        var counts = new Dictionary<string, int>(StringComparer.Ordinal);
+        foreach (var lib in run.Config.SelectedLibraryIds)
+        {
+            var view = views.FirstOrDefault(v => string.Equals(v.Id, lib, StringComparison.OrdinalIgnoreCase));
+            string[] types = string.Equals(view?.CollectionType, "tvshows", StringComparison.OrdinalIgnoreCase)
+                ? ["Series", "Episode"]
+                : ["Movie"];
+            foreach (var type in types)
+            {
+                var key = lib + "|" + type;
+                counts[key] = await CountAsync(run.Config, lib, type, ct).ConfigureAwait(false);
+                libraries.Add((lib, type));
+                _logger.LogInformation(
+                    "Emby Bridge: library {Name} has {Count} items of type {Type}.", view?.Name ?? lib, counts[key], type);
+                if (!run.Full && !state.Counts.ContainsKey(key))
+                {
+                    run.Full = true;
+                }
+            }
+        }
+
+        if (!run.Full)
+        {
+            var since = (state.SyncedUpTo!.Value - Overlap).ToString("yyyy-MM-ddTHH:mm:ssZ", CultureInfo.InvariantCulture);
+            var filter = "MinDateLastSaved=" + Uri.EscapeDataString(since);
+            foreach (var (lib, type) in libraries)
+            {
+                await SyncTypeAsync(run, lib, type, filter, ct).ConfigureAwait(false);
+                await AddNewSeriesEpisodesAsync(run, ct).ConfigureAwait(false);
+            }
+
+            // The libraries grew by more than Emby listed: do not trust the list.
+            foreach (var type in libraries.GroupBy(x => x.Type))
+            {
+                var missed = type.Sum(x => counts[x.Id + "|" + x.Type] - state.Counts[x.Id + "|" + x.Type]) - run.UnfamiliarCount(type.Key);
+                if (missed > 0)
+                {
+                    _logger.LogInformation(
+                        "Emby Bridge: {Missed} new items of type {Type} were not in Emby's list of changes; checking everything.", missed, type.Key);
+                    run.Full = true;
+                }
+            }
+
+            if (!run.Full)
+            {
+                await SettleContestedAsync(run, ct).ConfigureAwait(false);
+                return counts;
+            }
+
+            run.StartOver();
+        }
+
+        run.Total = counts.Values.Sum(x => (long)x);
+        foreach (var (lib, type) in libraries)
+        {
+            await SyncTypeAsync(run, lib, type, string.Empty, ct).ConfigureAwait(false);
+        }
+
+        return counts;
+    }
+
+    private Task SyncTypeAsync(SyncRun run, string lib, string type, string filter, CancellationToken ct) => type switch
+    {
+        "Series" => ForEachItemAsync<SeriesItem>(
+            run, lib, type, MetadataFields, filter, null, x => WriteSeriesAsync(run, x, ct), ct),
+        "Episode" => ForEachItemAsync<EpisodeItem>(
+            run, lib, type, EpisodeFields, filter, page => FindSeriesAsync(run, page, ct), x => WriteEpisodeAsync(run, x, ct), ct),
+        _ => ForEachItemAsync<MovieItem>(
+            run, lib, type, MetadataFields, filter, null, x => WriteMovieAsync(run, x, ct), ct)
+    };
 
     /// <summary>
     /// Runs an action on every item of a type in a library, page by page. One bad item is
     /// logged and skipped.
     /// </summary>
     private async Task ForEachItemAsync<T>(
-        SyncRun run, string lib, string type, string fields, Func<T, Task<bool>> write, CancellationToken ct)
+        SyncRun run, string lib, string type, string fields, string filter,
+        Func<List<T>, Task>? prepare, Func<T, Task> write, CancellationToken ct)
     {
         var startIndex = 0;
         while (true)
         {
-            var page = await FetchPageAsync<T>(run.Config, lib, type, fields, startIndex, PageSize, ct).ConfigureAwait(false);
+            var page = await FetchPageAsync<T>(run.Config, lib, type, fields, filter, startIndex, PageSize, ct).ConfigureAwait(false);
+            if (startIndex == 0 && !run.Full)
+            {
+                run.Total += page.TotalRecordCount;
+            }
+
             if (page.Items.Count == 0)
             {
+                run.Complete &= startIndex >= page.TotalRecordCount;
                 break;
+            }
+
+            if (prepare is not null)
+            {
+                await prepare(page.Items).ConfigureAwait(false);
             }
 
             foreach (var item in page.Items)
             {
                 ct.ThrowIfCancellationRequested();
-                var didWrite = false;
                 try
                 {
-                    didWrite = await write(item).ConfigureAwait(false);
+                    await write(item).ConfigureAwait(false);
                 }
                 catch (Exception ex) when (ex is not OperationCanceledException)
                 {
+                    run.Report.Failed++;
                     _logger.LogWarning(ex, "Emby Bridge: failed to write a {Type}", type);
                 }
 
-                run.Bump(didWrite);
+                run.Bump();
             }
 
             startIndex += page.Items.Count;
@@ -220,130 +355,287 @@ public class LibrarySyncTask : IScheduledTask
 
     // ------------------------------------------------------------------- movies
 
-    private static async Task<bool> WriteMovieAsync(SyncRun run, MovieItem movie, CancellationToken ct)
+    private static async Task WriteMovieAsync(SyncRun run, MovieItem movie, CancellationToken ct)
     {
         if (string.IsNullOrEmpty(movie.Id) || string.IsNullOrWhiteSpace(movie.Name))
         {
-            return false;
+            run.NoteUnfamiliar("Movie", movie.Id);
+            return;
         }
 
         var folderName = FolderName(movie.Name!, movie.ProductionYear);
-        var dir = Path.Combine(run.Config.SyncDirectory, MoviesFolder, folderName);
+        var title = Path.Combine(MoviesFolder, folderName);
+        var dir = Path.Combine(run.Config.SyncDirectory, title);
         var strmPath = Path.Combine(dir, folderName + ".strm");
-        if (!run.Claimed.Add(strmPath))
+        if (await WriteLinkAsync(run, "Movie", strmPath, movie.Id!, title, folderName, ct).ConfigureAwait(false))
         {
-            return false;
+            await WriteNfoAsync(run, Path.Combine(dir, "movie.nfo"), BuildMovieNfo(movie), title, !run.Full, ct).ConfigureAwait(false);
+            run.QueueArtwork(movie.Id!, title, movie.ImageTags, movie.BackdropImageTags);
         }
-
-        var written = await WriteLinkAsync(strmPath, run.BaseUrl, movie.Id!, ct).ConfigureAwait(false);
-        var nfoPath = Path.Combine(dir, "movie.nfo");
-        if (!File.Exists(nfoPath))
-        {
-            await File.WriteAllTextAsync(nfoPath, BuildMovieNfo(movie), ct).ConfigureAwait(false);
-            written = true;
-        }
-
-        run.QueueArtwork(movie.Id!, dir, movie.ImageTags, movie.BackdropImageTags);
-        return written;
     }
 
     // ----------------------------------------------------------------------- tv
 
-    private async Task SyncTvLibraryAsync(SyncRun run, string lib, CancellationToken ct)
-    {
-        // Pass 1: series -> folder name map + tvshow.nfo.
-        var seriesFolders = new Dictionary<string, string>(StringComparer.Ordinal);
-        await ForEachItemAsync<SeriesItem>(
-            run, lib, "Series", MetadataFields, x => WriteSeriesAsync(run, x, seriesFolders, ct), ct).ConfigureAwait(false);
-
-        // Pass 2: episodes -> SxxEyy .strm + .nfo in the right season folder.
-        await ForEachItemAsync<EpisodeItem>(
-            run, lib, "Episode", "Overview,PremiereDate", x => WriteEpisodeAsync(run, x, seriesFolders, ct), ct)
-            .ConfigureAwait(false);
-    }
-
-    private static async Task<bool> WriteSeriesAsync(
-        SyncRun run, SeriesItem series, IDictionary<string, string> seriesFolders, CancellationToken ct)
+    private static async Task WriteSeriesAsync(SyncRun run, SeriesItem series, CancellationToken ct)
     {
         if (string.IsNullOrEmpty(series.Id) || string.IsNullOrWhiteSpace(series.Name))
         {
-            return false;
+            run.NoteUnfamiliar("Series", series.Id);
+            return;
         }
 
         var folderName = FolderName(series.Name!, series.ProductionYear);
-        seriesFolders[series.Id!] = folderName;
-
-        var dir = Path.Combine(run.Config.SyncDirectory, ShowsFolder, folderName);
+        var known = !run.SeriesFolders.TryAdd(series.Id!, folderName);
+        var title = Path.Combine(ShowsFolder, folderName);
+        var dir = Path.Combine(run.Config.SyncDirectory, title);
         var nfoPath = Path.Combine(dir, "tvshow.nfo");
+        if (known)
+        {
+            return;
+        }
+
         if (!run.Claimed.Add(nfoPath))
         {
-            return false;
+            run.NoteUnfamiliar("Series", series.Id);
+            return;
         }
 
-        run.QueueArtwork(series.Id!, dir, series.ImageTags, series.BackdropImageTags);
+        if (!Directory.Exists(dir))
+        {
+            run.NoteUnfamiliar("Series", series.Id);
+            run.NewSeries.Add(series.Id!);
+            Directory.CreateDirectory(dir);
+        }
 
         // Files from before 1.2 hold ids only; replace those.
-        if (File.Exists(nfoPath)
-            && (string.IsNullOrEmpty(series.Overview)
-                || (await File.ReadAllTextAsync(nfoPath, ct).ConfigureAwait(false)).Contains("<plot>", StringComparison.Ordinal)))
-        {
-            return false;
-        }
-
-        Directory.CreateDirectory(dir);
-        await File.WriteAllTextAsync(nfoPath, BuildTvshowNfo(series), ct).ConfigureAwait(false);
-        return true;
+        var replace = !run.Full
+            || (File.Exists(nfoPath)
+                && !string.IsNullOrEmpty(series.Overview)
+                && !(await File.ReadAllTextAsync(nfoPath, ct).ConfigureAwait(false)).Contains("<plot>", StringComparison.Ordinal));
+        await WriteNfoAsync(run, nfoPath, BuildTvshowNfo(series), title, replace, ct).ConfigureAwait(false);
+        run.QueueArtwork(series.Id!, title, series.ImageTags, series.BackdropImageTags);
     }
 
-    private static async Task<bool> WriteEpisodeAsync(
-        SyncRun run, EpisodeItem episode, IReadOnlyDictionary<string, string> seriesFolders, CancellationToken ct)
+    /// <summary>Looks up the series of episodes whose series itself did not change.</summary>
+    private async Task FindSeriesAsync(SyncRun run, List<EpisodeItem> episodes, CancellationToken ct)
+    {
+        var missing = episodes.Select(x => x.SeriesId).OfType<string>()
+            .Where(x => x.Length > 0 && !run.SeriesFolders.ContainsKey(x)).Distinct(StringComparer.Ordinal).ToList();
+        if (run.Full || missing.Count == 0)
+        {
+            return;
+        }
+
+        foreach (var series in await FetchByIdAsync<SeriesItem>(run.Config, "Series", MetadataFields, missing, ct).ConfigureAwait(false))
+        {
+            await WriteSeriesAsync(run, series, ct).ConfigureAwait(false);
+        }
+    }
+
+    /// <summary>
+    /// Fetches all episodes of series whose folder is new. For one that was renamed on Emby,
+    /// the episodes themselves need not have changed.
+    /// </summary>
+    private async Task AddNewSeriesEpisodesAsync(SyncRun run, CancellationToken ct)
+    {
+        while (run.NewSeries.Count > 0)
+        {
+            var id = run.NewSeries[^1];
+            run.NewSeries.RemoveAt(run.NewSeries.Count - 1);
+            await ForEachItemAsync<EpisodeItem>(
+                run, id, "Episode", EpisodeFields, string.Empty, null, x => WriteEpisodeAsync(run, x, ct), ct).ConfigureAwait(false);
+        }
+    }
+
+    private static async Task WriteEpisodeAsync(SyncRun run, EpisodeItem episode, CancellationToken ct)
     {
         if (string.IsNullOrEmpty(episode.Id) || episode.IndexNumber is null)
         {
-            return false; // cannot name reliably without an episode number
+            run.NoteUnfamiliar("Episode", episode.Id);
+            return; // cannot name reliably without an episode number
         }
 
         string? folderName = null;
         if (!string.IsNullOrEmpty(episode.SeriesId))
         {
-            seriesFolders.TryGetValue(episode.SeriesId!, out folderName);
+            run.SeriesFolders.TryGetValue(episode.SeriesId!, out folderName);
         }
 
         if (string.IsNullOrEmpty(folderName))
         {
             if (string.IsNullOrWhiteSpace(episode.SeriesName))
             {
-                return false;
+                run.NoteUnfamiliar("Episode", episode.Id);
+                return;
             }
 
             folderName = Sanitize(episode.SeriesName!);
         }
 
         var season = episode.ParentIndexNumber ?? 1;
-        var strmPath = Path.Combine(
-            run.Config.SyncDirectory, ShowsFolder, folderName!, $"Season {season:D2}",
-            $"{folderName} S{season:D2}E{episode.IndexNumber.Value:D2}.strm");
-        if (!run.Claimed.Add(strmPath))
+        var name = $"{folderName} S{season:D2}E{episode.IndexNumber.Value:D2}";
+        var title = Path.Combine(ShowsFolder, folderName!);
+        var strmPath = Path.Combine(run.Config.SyncDirectory, title, $"Season {season:D2}", name + ".strm");
+        if (await WriteLinkAsync(run, "Episode", strmPath, episode.Id!, title, name, ct).ConfigureAwait(false))
         {
-            return false;
+            await WriteNfoAsync(
+                run, Path.ChangeExtension(strmPath, ".nfo"), BuildEpisodeNfo(episode, season), title, !run.Full, ct).ConfigureAwait(false);
+        }
+    }
+
+    // ----------------------------------------------------------------- removals
+
+    /// <summary>
+    /// Removes titles that are gone from Emby, or that moved to another file name. Emby is
+    /// asked about each one: a title can also be missing from the lists because its library
+    /// was deselected, or because the lists shifted while they were being read.
+    /// </summary>
+    private async Task RemoveVanishedAsync(SyncRun run, bool allowMany, CancellationToken ct)
+    {
+        if (!run.Complete || run.Report.Failed > 0)
+        {
+            _logger.LogWarning("Emby Bridge: not everything could be compared; removing nothing this time.");
+            return;
         }
 
-        var written = await WriteLinkAsync(strmPath, run.BaseUrl, episode.Id!, ct).ConfigureAwait(false);
-        var nfoPath = Path.ChangeExtension(strmPath, ".nfo");
-        if (!File.Exists(nfoPath))
+        foreach (var folder in new[] { MoviesFolder, ShowsFolder })
         {
-            await File.WriteAllTextAsync(nfoPath, BuildEpisodeNfo(episode, season), ct).ConfigureAwait(false);
-            written = true;
+            var root = Path.Combine(run.Config.SyncDirectory, folder);
+            if (!Directory.Exists(root))
+            {
+                continue;
+            }
+
+            var total = 0;
+            var moved = new List<string>();
+            var unclaimed = new List<(string Path, string Id)>();
+            foreach (var path in Directory.EnumerateFiles(root, "*.strm", SearchOption.AllDirectories))
+            {
+                total++;
+                if (run.Claimed.Contains(path)
+                    || StreamLink.PeekItemId(await File.ReadAllTextAsync(path, ct).ConfigureAwait(false)) is not { } id)
+                {
+                    continue; // current, or not one of ours
+                }
+
+                if (run.ClaimedIds.Contains(id))
+                {
+                    moved.Add(path);
+                }
+                else
+                {
+                    unclaimed.Add((path, id));
+                }
+            }
+
+            var gone = moved;
+            if (unclaimed.Count > 0)
+            {
+                var present = await FindPresentAsync(run, unclaimed.Select(x => x.Id).ToList(), ct).ConfigureAwait(false);
+                if (present is null)
+                {
+                    run.Report.Message = "Emby did not answer properly when asked about missing titles, so none were removed.";
+                    continue;
+                }
+
+                var vanished = unclaimed.Where(x => !present.Contains(x.Id)).Select(x => x.Path).ToList();
+                if (!allowMany && vanished.Count > Math.Max(RemovalFloor, total / RemovalShare))
+                {
+                    run.Report.HeldBack += vanished.Count;
+                    run.Report.Message = "An unusually large number of titles has gone from Emby, so they were kept.";
+                    _logger.LogWarning(
+                        "Emby Bridge: {Count} of {Total} files in {Folder} are gone from Emby; keeping them until you confirm on the plugin page.",
+                        vanished.Count, total, folder);
+                }
+                else
+                {
+                    gone.AddRange(vanished);
+                }
+            }
+
+            foreach (var path in gone)
+            {
+                ct.ThrowIfCancellationRequested();
+                RemoveTitleFile(run, path);
+                run.Report.Removed++;
+            }
+        }
+    }
+
+    /// <summary>Returns which of the ids Emby still has, or null when the answers make no sense.</summary>
+    private async Task<HashSet<string>?> FindPresentAsync(SyncRun run, List<string> ids, CancellationToken ct)
+    {
+        // Something that certainly exists goes along with each question.
+        if (run.ClaimedIds.FirstOrDefault() is not { } control)
+        {
+            return null;
         }
 
-        return written;
+        var present = new HashSet<string>(StringComparer.Ordinal);
+        foreach (var batch in ids.Distinct(StringComparer.Ordinal).Chunk(IdBatch))
+        {
+            var answer = await FetchByIdAsync<TitleProbe>(run.Config, "Movie,Episode", string.Empty, [control, .. batch], ct).ConfigureAwait(false);
+            var found = answer.Select(x => x.Id).OfType<string>().ToHashSet(StringComparer.Ordinal);
+            if (!found.Contains(control))
+            {
+                return null;
+            }
+
+            present.UnionWith(found);
+        }
+
+        return present;
+    }
+
+    /// <summary>Removes the folders of a removed title, unless they hold files the sync did not write.</summary>
+    private static void RemoveEmptyFolders(string dir, string root)
+    {
+        while (dir.Length > root.Length)
+        {
+            var entries = Directory.GetFileSystemEntries(dir);
+            if (entries.Any(x => !OwnFiles.Contains(Path.GetFileName(x)) || Directory.Exists(x)))
+            {
+                return;
+            }
+
+            foreach (var file in entries)
+            {
+                File.Delete(file);
+            }
+
+            Directory.Delete(dir);
+            dir = Path.GetDirectoryName(dir)!;
+        }
+    }
+
+    /// <summary>
+    /// Two Emby items can map to one file name. When only changes are fetched, a newcomer
+    /// takes the file over only if the item that has it is gone, as after a file was replaced.
+    /// </summary>
+    private async Task SettleContestedAsync(SyncRun run, CancellationToken ct)
+    {
+        if (run.Contested.Count == 0
+            || await FindPresentAsync(run, run.Contested.Select(x => x.OldId).ToList(), ct).ConfigureAwait(false) is not { } present)
+        {
+            return;
+        }
+
+        foreach (var (path, oldId, newId, title) in run.Contested.Where(x => !present.Contains(x.OldId)))
+        {
+            await File.WriteAllTextAsync(path, StreamLink.Build(run.BaseUrl, newId), ct).ConfigureAwait(false);
+            await RemoveEarlierFileAsync(run, newId, path, ct).ConfigureAwait(false);
+            run.Files.Remove(oldId);
+            run.Changed.Add(title);
+            run.Report.Updated++;
+        }
     }
 
     // ------------------------------------------------------------------ artwork
 
-    private async Task<int> FetchArtworkAsync(SyncRun run, CancellationToken ct)
+    /// <returns>Whether it gave up early.</returns>
+    private async Task<bool> FetchArtworkAsync(SyncRun run, CancellationToken ct)
     {
-        int done = 0, fetched = 0, failuresInARow = 0;
+        int done = 0, fetched = 0, failed = 0, failuresInARow = 0;
         using var stop = CancellationTokenSource.CreateLinkedTokenSource(ct);
         try
         {
@@ -357,6 +649,7 @@ public class LibrarySyncTask : IScheduledTask
                         if (await DownloadWithReauth(run.Config, image, token).ConfigureAwait(false))
                         {
                             Interlocked.Increment(ref fetched);
+                            run.ArtworkArrived(image.Title);
                         }
 
                         Interlocked.Exchange(ref failuresInARow, 0);
@@ -364,6 +657,7 @@ public class LibrarySyncTask : IScheduledTask
                     catch (Exception ex) when (!token.IsCancellationRequested)
                     {
                         _logger.LogDebug(ex, "Emby Bridge: could not fetch {Path}", image.Path);
+                        Interlocked.Increment(ref failed);
                         if (Interlocked.Increment(ref failuresInARow) >= ArtworkFailureLimit)
                         {
                             await stop.CancelAsync().ConfigureAwait(false);
@@ -377,9 +671,15 @@ public class LibrarySyncTask : IScheduledTask
         {
             _logger.LogWarning(
                 "Emby Bridge: {Count} images in a row failed; leaving the rest for the next sync.", ArtworkFailureLimit);
+            return true;
+        }
+        finally
+        {
+            run.Report.Images = fetched;
+            run.Report.ImagesFailed = failed;
         }
 
-        return fetched;
+        return false;
     }
 
     private async Task<bool> DownloadWithReauth(PluginConfiguration c, ArtworkJob image, CancellationToken ct)
@@ -403,19 +703,101 @@ public class LibrarySyncTask : IScheduledTask
     /// Writes a .strm file unless it already holds the right link. An outdated link (other
     /// base URL, or signed with an earlier secret) is replaced.
     /// </summary>
+    /// <returns>Whether the item has this file, which it does not when another one came first.</returns>
     private static async Task<bool> WriteLinkAsync(
-        string path, string baseUrl, string itemId, CancellationToken ct)
+        SyncRun run, string type, string path, string itemId, string title, string name, CancellationToken ct)
     {
-        var link = StreamLink.Build(baseUrl, itemId);
-        if (File.Exists(path)
-            && string.Equals(await File.ReadAllTextAsync(path, ct).ConfigureAwait(false), link, StringComparison.Ordinal))
+        if (!run.Claimed.Add(path))
         {
+            if (!run.ClaimedIds.Contains(itemId))
+            {
+                run.NoteUnfamiliar(type, itemId);
+            }
+
+            return false;
+        }
+
+        var link = StreamLink.Build(run.BaseUrl, itemId);
+        var current = File.Exists(path) ? await File.ReadAllTextAsync(path, ct).ConfigureAwait(false) : null;
+        if (string.Equals(current, link, StringComparison.Ordinal))
+        {
+            run.ClaimedIds.Add(itemId);
+            run.Files[itemId] = Path.GetRelativePath(run.Config.SyncDirectory, path);
+            return true;
+        }
+
+        run.NoteUnfamiliar(type, itemId);
+        if (!run.Full && StreamLink.PeekItemId(current) is { } other && other != itemId)
+        {
+            run.Contested.Add((path, other, itemId, title));
             return false;
         }
 
         Directory.CreateDirectory(Path.GetDirectoryName(path)!);
         await File.WriteAllTextAsync(path, link, ct).ConfigureAwait(false);
+        run.ClaimedIds.Add(itemId);
+        run.Changed.Add(title);
+        if (await RemoveEarlierFileAsync(run, itemId, path, ct).ConfigureAwait(false))
+        {
+            run.Report.Updated++;
+        }
+        else if (current is null)
+        {
+            run.Report.Added++;
+            if (run.Report.AddedNames.Count < NamesShown)
+            {
+                run.Report.AddedNames.Add(name);
+            }
+        }
+        else
+        {
+            run.Report.Updated++;
+        }
+
         return true;
+    }
+
+    /// <summary>Removes the file an item had under another name, and notes the new one.</summary>
+    /// <returns>Whether there was one.</returns>
+    private static async Task<bool> RemoveEarlierFileAsync(SyncRun run, string itemId, string path, CancellationToken ct)
+    {
+        run.Files.TryGetValue(itemId, out var earlier);
+        run.Files[itemId] = Path.GetRelativePath(run.Config.SyncDirectory, path);
+        var full = earlier is null ? null : Path.Combine(run.Config.SyncDirectory, earlier);
+        if (full is null
+            || string.Equals(full, path, StringComparison.Ordinal)
+            || !File.Exists(full)
+            || StreamLink.PeekItemId(await File.ReadAllTextAsync(full, ct).ConfigureAwait(false)) != itemId)
+        {
+            return false;
+        }
+
+        RemoveTitleFile(run, full);
+        return true;
+    }
+
+    private static void RemoveTitleFile(SyncRun run, string path)
+    {
+        var parts = Path.GetRelativePath(run.Config.SyncDirectory, path).Split(Path.DirectorySeparatorChar);
+        run.Changed.Add(Path.Combine(parts[0], parts[1]));
+        File.Delete(path);
+        File.Delete(Path.ChangeExtension(path, ".nfo"));
+        RemoveEmptyFolders(Path.GetDirectoryName(path)!, Path.Combine(run.Config.SyncDirectory, parts[0]));
+    }
+
+    private static async Task WriteNfoAsync(
+        SyncRun run, string path, string content, string title, bool replace, CancellationToken ct)
+    {
+        var exists = File.Exists(path);
+        if (exists
+            && (!replace || string.Equals(await File.ReadAllTextAsync(path, ct).ConfigureAwait(false), content, StringComparison.Ordinal)))
+        {
+            return;
+        }
+
+        await File.WriteAllTextAsync(path, content, ct).ConfigureAwait(false);
+        run.Report.Updated += exists ? 1 : 0;
+        run.Changed.Add(title);
     }
 
     private static string FolderName(string name, int? year)
@@ -425,14 +807,14 @@ public class LibrarySyncTask : IScheduledTask
 
     /// <summary>Fetches a page, retrying when the server is briefly unavailable.</summary>
     private async Task<ItemsResult<T>> FetchPageAsync<T>(
-        PluginConfiguration c, string lib, string includeTypes, string fields,
+        PluginConfiguration c, string lib, string includeTypes, string fields, string filter,
         int startIndex, int limit, CancellationToken ct)
     {
         for (var attempt = 1; ; attempt++)
         {
             try
             {
-                return await FetchPageWithReauth<T>(c, lib, includeTypes, fields, startIndex, limit, ct).ConfigureAwait(false);
+                return await FetchPageWithReauth<T>(c, lib, includeTypes, fields, filter, startIndex, limit, ct).ConfigureAwait(false);
             }
             catch (Exception ex) when (attempt < PageAttempts && !ct.IsCancellationRequested && IsTransient(ex))
             {
@@ -442,27 +824,41 @@ public class LibrarySyncTask : IScheduledTask
         }
     }
 
+    /// <summary>Fetches items by id, wherever they are. Ones that do not exist are left out.</summary>
+    private async Task<List<T>> FetchByIdAsync<T>(
+        PluginConfiguration c, string includeTypes, string fields, IEnumerable<string> ids, CancellationToken ct)
+    {
+        var found = new List<T>();
+        foreach (var batch in ids.Chunk(IdBatch + 1))
+        {
+            var filter = "Ids=" + string.Join(',', batch.Select(Uri.EscapeDataString));
+            found.AddRange((await FetchPageAsync<T>(c, string.Empty, includeTypes, fields, filter, 0, batch.Length, ct).ConfigureAwait(false)).Items);
+        }
+
+        return found;
+    }
+
     private static bool IsTransient(Exception ex)
         => ex is HttpRequestException or TaskCanceledException
             || (ex is ConnectClient.ConnectException e
                 && ((int)e.StatusCode >= 500 || e.StatusCode == HttpStatusCode.TooManyRequests));
 
     private async Task<ItemsResult<T>> FetchPageWithReauth<T>(
-        PluginConfiguration c, string lib, string includeTypes, string fields,
+        PluginConfiguration c, string lib, string includeTypes, string fields, string filter,
         int startIndex, int limit, CancellationToken ct)
     {
         var token = c.AccessToken;
         try
         {
             return await _connect.GetItemsPageAsync<T>(
-                c.ServerUrl, c.LocalUserId, c.AccessToken, lib, includeTypes, fields, startIndex, limit, c.DeviceId, ct)
+                c.ServerUrl, c.LocalUserId, c.AccessToken, lib, includeTypes, fields, filter, startIndex, limit, c.DeviceId, ct)
                 .ConfigureAwait(false);
         }
         catch (ConnectClient.ConnectException ex) when (ex.StatusCode == HttpStatusCode.Unauthorized)
         {
             await _session.RenewAsync(token, ct).ConfigureAwait(false);
             return await _connect.GetItemsPageAsync<T>(
-                c.ServerUrl, c.LocalUserId, c.AccessToken, lib, includeTypes, fields, startIndex, limit, c.DeviceId, ct)
+                c.ServerUrl, c.LocalUserId, c.AccessToken, lib, includeTypes, fields, filter, startIndex, limit, c.DeviceId, ct)
                 .ConfigureAwait(false);
         }
     }
@@ -485,7 +881,7 @@ public class LibrarySyncTask : IScheduledTask
 
     private async Task<int> CountAsync(PluginConfiguration c, string lib, string includeTypes, CancellationToken ct)
     {
-        var page = await FetchPageAsync<CountProbe>(c, lib, includeTypes, string.Empty, 0, 0, ct).ConfigureAwait(false);
+        var page = await FetchPageAsync<CountProbe>(c, lib, includeTypes, string.Empty, string.Empty, 0, 0, ct).ConfigureAwait(false);
         return page.TotalRecordCount;
     }
 
@@ -623,7 +1019,12 @@ public class LibrarySyncTask : IScheduledTask
     {
     }
 
-    private sealed record ArtworkJob(string ItemId, string Query, string Path);
+    /// <summary>Minimal shape for asking which items exist.</summary>
+    private sealed class TitleProbe : TitleItem
+    {
+    }
+
+    private sealed record ArtworkJob(string ItemId, string Query, string Path, string Title);
 
     /// <summary>What one run of the task keeps track of.</summary>
     private sealed class SyncRun
@@ -632,6 +1033,7 @@ public class LibrarySyncTask : IScheduledTask
         private const double CatalogueShare = 40;
 
         private readonly IProgress<double> _progress;
+        private readonly Dictionary<string, HashSet<string>> _unfamiliar = new(StringComparer.Ordinal);
 
         public SyncRun(PluginConfiguration config, string baseUrl, IProgress<double> progress)
         {
@@ -644,11 +1046,17 @@ public class LibrarySyncTask : IScheduledTask
 
         public string BaseUrl { get; }
 
+        public SyncReport Report { get; } = new() { Started = DateTime.UtcNow };
+
+        /// <summary>Gets or sets a value indicating whether everything is compared, not only what changed.</summary>
+        public bool Full { get; set; }
+
+        /// <summary>Gets or sets a value indicating whether every page Emby promised arrived.</summary>
+        public bool Complete { get; set; } = true;
+
         public long Total { get; set; }
 
         public long Processed { get; private set; }
-
-        public long Written { get; private set; }
 
         /// <summary>
         /// Gets the files this run is responsible for. Two remote items can map to one file
@@ -656,31 +1064,86 @@ public class LibrarySyncTask : IScheduledTask
         /// </summary>
         public HashSet<string> Claimed { get; } = new(StringComparer.Ordinal);
 
+        /// <summary>Gets the Emby items seen in this run that have a file.</summary>
+        public HashSet<string> ClaimedIds { get; } = new(StringComparer.Ordinal);
+
+        /// <summary>Gets the file of each Emby item, relative to the sync directory, as of now.</summary>
+        public Dictionary<string, string> Files { get; init; } = new(StringComparer.Ordinal);
+
+        /// <summary>Gets the folder names of series, by Emby id.</summary>
+        public Dictionary<string, string> SeriesFolders { get; } = new(StringComparer.Ordinal);
+
+        /// <summary>Gets the ids of series that had no folder.</summary>
+        public List<string> NewSeries { get; } = new();
+
+        /// <summary>Gets the files that belong to one item and are wanted by another.</summary>
+        public List<(string Path, string OldId, string NewId, string Title)> Contested { get; } = new();
+
+        /// <summary>Gets the title folders with changes, relative to the sync directory.</summary>
+        public HashSet<string> Changed { get; } = new(StringComparer.Ordinal);
+
         public List<ArtworkJob> Artwork { get; } = new();
 
-        public void Bump(bool didWrite)
+        /// <summary>
+        /// Notes an item that no file on disk pointed at. There are at least as many as Emby has
+        /// gained, or its list of changes is missing some.
+        /// </summary>
+        public void NoteUnfamiliar(string type, string? id)
+        {
+            if (!_unfamiliar.TryGetValue(type, out var ids))
+            {
+                _unfamiliar[type] = ids = new HashSet<string>(StringComparer.Ordinal);
+            }
+
+            ids.Add(id ?? string.Empty);
+        }
+
+        public int UnfamiliarCount(string type) => _unfamiliar.TryGetValue(type, out var ids) ? ids.Count : 0;
+
+        /// <summary>Forgets what was seen, but not what was done, before checking everything.</summary>
+        public void StartOver()
+        {
+            Claimed.Clear();
+            ClaimedIds.Clear();
+            SeriesFolders.Clear();
+            NewSeries.Clear();
+            Contested.Clear();
+            Artwork.Clear();
+            Processed = 0;
+            Complete = true;
+        }
+
+        public void Bump()
         {
             Processed++;
-            Written += didWrite ? 1 : 0;
             _progress.Report(Math.Min(CatalogueShare, Processed * CatalogueShare / Math.Max(Total, 1)));
         }
 
         public void ReportArtwork(int done)
-            => _progress.Report(CatalogueShare + (done * (100 - CatalogueShare) / Artwork.Count));
+            => _progress.Report(CatalogueShare + (done * (99 - CatalogueShare) / Artwork.Count));
+
+        public void ArtworkArrived(string title)
+        {
+            lock (Changed)
+            {
+                Changed.Add(title);
+            }
+        }
 
         public void QueueArtwork(
-            string itemId, string dir, IReadOnlyDictionary<string, string> imageTags, IReadOnlyCollection<string> backdropTags)
+            string itemId, string title, IReadOnlyDictionary<string, string> imageTags, IReadOnlyCollection<string> backdropTags)
         {
+            var dir = Path.Combine(Config.SyncDirectory, title);
             var poster = Path.Combine(dir, "poster.jpg");
             if (imageTags.ContainsKey("Primary") && !File.Exists(poster))
             {
-                Artwork.Add(new ArtworkJob(itemId, PosterQuery, poster));
+                Artwork.Add(new ArtworkJob(itemId, PosterQuery, poster, title));
             }
 
             var fanart = Path.Combine(dir, "fanart.jpg");
             if (backdropTags.Count > 0 && !File.Exists(fanart))
             {
-                Artwork.Add(new ArtworkJob(itemId, FanartQuery, fanart));
+                Artwork.Add(new ArtworkJob(itemId, FanartQuery, fanart, title));
             }
         }
     }

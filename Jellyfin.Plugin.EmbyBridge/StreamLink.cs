@@ -46,6 +46,16 @@ public static class StreamLink
         return IsValid(itemId, rest[(query + 5)..]) ? itemId : null;
     }
 
+    /// <summary>Gets the item id from a link whatever its signature. Never use it to grant access.</summary>
+    /// <param name="link">The content of a .strm file.</param>
+    /// <returns>The item id, or null when it is not a relay link.</returns>
+    public static string? PeekItemId(string? link)
+    {
+        var start = link?.IndexOf(RoutePrefix, StringComparison.Ordinal) ?? -1;
+        var id = start < 0 ? string.Empty : link![(start + RoutePrefix.Length)..].Split('?')[0].Trim();
+        return id.Length == 0 ? null : Uri.UnescapeDataString(id);
+    }
+
     /// <summary>Gets whether a link was written by this plugin, even if it no longer works.</summary>
     /// <param name="link">A link, such as the content of a .strm file.</param>
     /// <returns>True for a current or outdated link.</returns>
