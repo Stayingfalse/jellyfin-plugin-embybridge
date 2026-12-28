@@ -105,7 +105,7 @@ Jellyfin.Plugin.EmbyBridge/
 ├── EmbyConnect/
 │   ├── ConnectClient.cs            # auth (pwd + pin), servers, exchange
 │   └── Models/                     # Connect* / Exchange* / Pin* DTOs
-├── Playback/                       # file details + subtitles from Emby, sound track choice
+├── Playback/                       # file details, subtitles, message videos, stream relay
 ├── Api/
 │   └── EmbyBridgeController.cs      # config-page actions (+ Stream relay, later)
 └── ScheduledTasks/
@@ -201,9 +201,13 @@ Full v1 pipeline validated live 2026-12 (same account):
 - **Relay streaming:** `HttpCompletionOption.ResponseHeadersRead` + copy to `Response.Body`;
   forward `Range`, copy `206`/`Content-Range`/`Content-Length`/`Accept-Ranges`/`Content-Type`.
 
-- **Playback wrappers (1.3):** `PluginServiceRegistrator` replaces Jellyfin's `IMediaSourceManager`
-  and `ISubtitleEncoder` with wrappers around the originals. A Jellyfin update that changes either
-  interface needs a rebuild. They act only on items whose `.strm` holds a validly signed link.
+- **Playback wrappers (1.3):** `PluginServiceRegistrator` replaces Jellyfin's `IMediaSourceManager`,
+  `ISubtitleEncoder` and `IUserDataManager` with wrappers around the originals. A Jellyfin update that changes one of these
+  interfaces needs a rebuild. They act only on items whose `.strm` holds a validly signed link.
+- **Message videos (1.3):** `Playback/Notices/*.mp4.br` are four-hour stills (`docs/make-notices.py`: one encoded minute,
+  repeated, Brotli-packed). The length makes resuming partway work and stops autoplay from moving
+  on. They are served under the title's own source id because players ask for the id they know;
+  `BridgeUserDataManager` discards progress reports while one is showing.
 - **Stream positions matter:** ffmpeg selects streams by position, so Emby's list is used only when
   it is gapless and there is a single version. Otherwise Jellyfin inspects the file (`StreamMapper`).
 

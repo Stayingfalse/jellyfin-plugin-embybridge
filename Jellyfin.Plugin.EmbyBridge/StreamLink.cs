@@ -46,6 +46,12 @@ public static class StreamLink
         return IsValid(itemId, rest[(query + 5)..]) ? itemId : null;
     }
 
+    /// <summary>Gets whether a link was written by this plugin, even if it no longer works.</summary>
+    /// <param name="link">A link, such as the content of a .strm file.</param>
+    /// <returns>True for a current or outdated link.</returns>
+    public static bool IsBridgeLink(string? link)
+        => link?.Contains(RoutePrefix, StringComparison.Ordinal) == true;
+
     /// <summary>Checks a link's signature.</summary>
     /// <param name="itemId">The requested item id.</param>
     /// <param name="signature">The signature from the link.</param>

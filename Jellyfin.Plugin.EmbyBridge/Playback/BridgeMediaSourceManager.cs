@@ -25,14 +25,17 @@ public sealed class BridgeMediaSourceManager : IMediaSourceManager, IDisposable
 
     private readonly IMediaSourceManager _inner;
     private readonly PlaybackDetails _details;
+    private readonly PlaybackNotices _notices;
 
     /// <summary>
     /// Initializes a new instance of the <see cref="BridgeMediaSourceManager"/> class.
     /// </summary>
     /// <param name="inner">Jellyfin's own manager.</param>
     /// <param name="details">The details from Emby.</param>
-    public BridgeMediaSourceManager(IMediaSourceManager inner, PlaybackDetails details)
+    /// <param name="notices">The videos for titles that cannot play.</param>
+    public BridgeMediaSourceManager(IMediaSourceManager inner, PlaybackDetails details, PlaybackNotices notices)
     {
+        _notices = notices;
         _inner = inner;
         _details = details;
     }
@@ -54,16 +57,43 @@ public sealed class BridgeMediaSourceManager : IMediaSourceManager, IDisposable
         var embyId = PlaybackDetails.GetEmbyId(item);
         if (embyId is null)
         {
+            if (allowMediaProbe && user is not null && PlaybackDetails.HasDeadLink(item))
+            {
+                _notices.Show(item.Id, user.Id, PlaybackFault.Login);
+                return await GetNoticeAsync(item, PlaybackFault.Login, cancellationToken).ConfigureAwait(false);
+            }
+
+            if (user is null && _notices.ForCurrentDevice(item.Id) is { } shown)
+            {
+                return await GetNoticeAsync(item, shown, cancellationToken).ConfigureAwait(false);
+            }
+
             return await _inner.GetPlaybackMediaSources(item, user, allowMediaProbe, enablePathSubstitution, cancellationToken)
                 .ConfigureAwait(false);
         }
 
         var config = Plugin.Instance!.Configuration;
-        if (allowMediaProbe
-            && config.UseEmbyFileDetails
-            && await _details.EnsureAsync((Video)item, embyId, cancellationToken).ConfigureAwait(false))
+        if (user is null && _notices.ForCurrentDevice(item.Id) is { } notice)
         {
-            allowMediaProbe = false;
+            return await GetNoticeAsync(item, notice, cancellationToken).ConfigureAwait(false);
+        }
+
+        if (allowMediaProbe)
+        {
+            // Players ask with a user when someone presses play; the server's own helpers do not.
+            var (ready, fault) = await _details.EnsureAsync((Video)item, embyId, user is not null, cancellationToken).ConfigureAwait(false);
+            if (user is not null)
+            {
+                if (fault is not null)
+                {
+                    _notices.Show(item.Id, user.Id, fault.Value);
+                    return await GetNoticeAsync(item, fault.Value, cancellationToken).ConfigureAwait(false);
+                }
+
+                _notices.Clear(item.Id, user.Id);
+            }
+
+            allowMediaProbe = !ready;
         }
 
         var sources = await _inner.GetPlaybackMediaSources(item, user, allowMediaProbe, enablePathSubstitution, cancellationToken)
@@ -88,6 +118,19 @@ public sealed class BridgeMediaSourceManager : IMediaSourceManager, IDisposable
         }
 
         return sources;
+    }
+
+    private async Task<IReadOnlyList<MediaSourceInfo>> GetNoticeAsync(
+        BaseItem item, PlaybackFault fault, CancellationToken cancellationToken)
+    {
+        // Under the ids of the title's own versions: players ask for the one they already know.
+        var result = new List<MediaSourceInfo>();
+        foreach (var source in _inner.GetStaticMediaSources(item, false))
+        {
+            result.Add(await _notices.GetSourceAsync(source.Id, fault, cancellationToken).ConfigureAwait(false));
+        }
+
+        return result;
     }
 
     // Without a user, the caller is the server itself: ffmpeg, the subtitle code or a direct relay.

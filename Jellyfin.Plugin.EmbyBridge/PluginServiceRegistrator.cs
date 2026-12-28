@@ -27,13 +27,20 @@ public class PluginServiceRegistrator : IPluginServiceRegistrator
         // Singleton: its lock is what keeps token renewals to one at a time.
         serviceCollection.AddSingleton<EmbySession>();
 
+        serviceCollection.AddHttpContextAccessor();
+        serviceCollection.AddSingleton<StreamRelay>();
+        serviceCollection.AddSingleton<PlaybackNotices>();
         serviceCollection.AddSingleton<PlaybackDetails>();
-        Wrap<IMediaSourceManager>(serviceCollection, (inner, details) => new BridgeMediaSourceManager(inner, details));
-        Wrap<ISubtitleEncoder>(serviceCollection, (inner, details) => new BridgeSubtitleEncoder(inner, details));
+        Wrap<IMediaSourceManager>(serviceCollection, (inner, sp) => new BridgeMediaSourceManager(
+            inner, sp.GetRequiredService<PlaybackDetails>(), sp.GetRequiredService<PlaybackNotices>()));
+        Wrap<ISubtitleEncoder>(serviceCollection, (inner, sp) => new BridgeSubtitleEncoder(
+            inner, sp.GetRequiredService<PlaybackDetails>()));
+        Wrap<IUserDataManager>(serviceCollection, (inner, sp) => new BridgeUserDataManager(
+            inner, sp.GetRequiredService<PlaybackNotices>()));
     }
 
     /// <summary>Puts a wrapper around a service that Jellyfin has already registered.</summary>
-    private static void Wrap<T>(IServiceCollection services, Func<T, PlaybackDetails, T> wrap)
+    private static void Wrap<T>(IServiceCollection services, Func<T, IServiceProvider, T> wrap)
         where T : class
     {
         var original = services.LastOrDefault(d => d.ServiceType == typeof(T));
@@ -43,8 +50,6 @@ public class PluginServiceRegistrator : IPluginServiceRegistrator
         }
 
         services.Remove(original);
-        services.AddSingleton(sp => wrap(
-            (T)ActivatorUtilities.CreateInstance(sp, type),
-            sp.GetRequiredService<PlaybackDetails>()));
+        services.AddSingleton(sp => wrap((T)ActivatorUtilities.CreateInstance(sp, type), sp));
     }
 }

@@ -8,5 +8,5 @@
     "overview": "Playback-only bridge that surfaces a remote Emby library inside Jellyfin.",
     "description": "Playback-only Jellyfin plugin that surfaces a remote Emby server's library via Emby Connect and relays playback on demand. Writes only a catalogue (.strm/.nfo/artwork); does not download or persist media.",
     "category": "Metadata",
-    "timestamp": "2026-12-28T02:12:40Z"
+    "timestamp": "2026-12-28T02:39:45Z"
 }

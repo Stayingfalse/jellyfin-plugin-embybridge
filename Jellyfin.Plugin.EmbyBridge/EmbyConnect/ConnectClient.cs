@@ -258,6 +258,25 @@ public class ConnectClient
         return Deserialize<PlayableItem>(body, "item");
     }
 
+    /// <summary>Checks that an Emby server, and not just something in front of it, answers.</summary>
+    /// <param name="serverUrl">The server base URL.</param>
+    /// <param name="timeout">How long to wait.</param>
+    /// <returns>True when Emby itself answered.</returns>
+    public async Task<bool> IsEmbyAsync(string serverUrl, TimeSpan timeout)
+    {
+        using var cancel = new CancellationTokenSource(timeout);
+        try
+        {
+            using var request = new HttpRequestMessage(HttpMethod.Get, $"{serverUrl}/emby/System/Info/Public");
+            var body = await SendAsync(request, "ping", cancel.Token).ConfigureAwait(false);
+            return !string.IsNullOrEmpty(Deserialize<ServerView>(body, "ping").Id);
+        }
+        catch (Exception ex) when (ex is ConnectException or HttpRequestException or OperationCanceledException)
+        {
+            return false;
+        }
+    }
+
     /// <summary>Downloads an image or subtitle to a file. Returns false (no throw) when there is none.</summary>
     /// <param name="absoluteUrl">The full image URL on the target server.</param>
     /// <param name="accessToken">The local access token.</param>

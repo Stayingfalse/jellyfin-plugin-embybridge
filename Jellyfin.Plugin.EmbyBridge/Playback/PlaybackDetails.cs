@@ -10,6 +10,7 @@ using System.Text;
 using System.Threading;
 using System.Threading.Tasks;
 using Jellyfin.Plugin.EmbyBridge.EmbyConnect;
+using Jellyfin.Plugin.EmbyBridge.EmbyConnect.Models;
 using MediaBrowser.Common.Configuration;
 using MediaBrowser.Controller;
 using MediaBrowser.Controller.Entities;
@@ -27,6 +28,7 @@ namespace Jellyfin.Plugin.EmbyBridge.Playback;
 public sealed class PlaybackDetails : IDisposable
 {
     private static readonly TimeSpan DetailsLifetime = TimeSpan.FromMinutes(10);
+    private static readonly TimeSpan PressPlayLifetime = TimeSpan.FromSeconds(30);
     private static readonly TimeSpan DetailsTimeout = TimeSpan.FromSeconds(6);
     private static readonly TimeSpan SubtitleTimeout = TimeSpan.FromSeconds(90);
     private static readonly TimeSpan SubtitleLifetime = TimeSpan.FromDays(30);
@@ -38,7 +40,7 @@ public sealed class PlaybackDetails : IDisposable
     private readonly IHttpClientFactory _httpClientFactory;
     private readonly ILogger<PlaybackDetails> _logger;
     private readonly string _subtitleDirectory;
-    private readonly Dictionary<string, (DateTime Expires, Task<Details> Task)> _details = new();
+    private readonly Dictionary<string, (DateTime Asked, Task<Details> Task)> _details = new();
     private readonly ConcurrentDictionary<string, Lazy<Task<string>>> _downloads = new();
     private readonly SemaphoreSlim _saveLock = new(1, 1);
     private readonly SemaphoreSlim _internalLock = new(1, 1);
@@ -80,45 +82,85 @@ public sealed class PlaybackDetails : IDisposable
     public static string? GetEmbyId(BaseItem? item)
         => item is Video { IsShortcut: true } video ? StreamLink.TryGetItemId(video.ShortcutPath) : null;
 
+    /// <summary>Gets whether the plugin created an item, but its link stopped working (signed out since).</summary>
+    /// <param name="item">The Jellyfin item.</param>
+    /// <returns>True when a new sign-in and sync are needed.</returns>
+    public static bool HasDeadLink(BaseItem? item)
+        => item is Video { IsShortcut: true } video
+            && StreamLink.IsBridgeLink(video.ShortcutPath)
+            && StreamLink.TryGetItemId(video.ShortcutPath) is null;
+
     // ------------------------------------------------------------ file details
 
-    /// <summary>Stores the file's current details from Emby on the Jellyfin item.</summary>
+    /// <summary>
+    /// Checks that Emby can play a title, and stores the file's current details on the Jellyfin item.
+    /// </summary>
     /// <param name="video">The Jellyfin item.</param>
     /// <param name="embyId">Its Emby id.</param>
+    /// <param name="pressedPlay">True when someone is about to watch, so the answer must be fresh.</param>
     /// <param name="cancellationToken">A cancellation token.</param>
-    /// <returns>True when the item has usable details; false when Jellyfin should inspect the file.</returns>
-    public async Task<bool> EnsureAsync(Video video, string embyId, CancellationToken cancellationToken)
+    /// <returns>
+    /// Ready: whether the item has usable details (otherwise Jellyfin should inspect the file).
+    /// Fault: why Emby cannot play it, if so.
+    /// </returns>
+    public async Task<(bool Ready, PlaybackFault? Fault)> EnsureAsync(
+        Video video, string embyId, bool pressedPlay, CancellationToken cancellationToken)
     {
         try
         {
-            var details = await GetAsync(embyId).WaitAsync(cancellationToken).ConfigureAwait(false);
+            var details = await GetAsync(embyId, pressedPlay ? PressPlayLifetime : DetailsLifetime)
+                .WaitAsync(cancellationToken).ConfigureAwait(false);
+            if (!Plugin.Instance!.Configuration.UseEmbyFileDetails)
+            {
+                return (false, null);
+            }
+
             if (details.InspectReason is not null)
             {
                 _logger.LogInformation(
                     "Emby Bridge: letting Jellyfin inspect \"{Name}\": {Reason}", video.Name, details.InspectReason);
-                return false;
+                return (false, null);
             }
 
             await SaveAsync(video, details, cancellationToken).ConfigureAwait(false);
-            return true;
+            return (true, null);
         }
         catch (Exception ex) when (ex is not OperationCanceledException || !cancellationToken.IsCancellationRequested)
         {
-            _logger.LogWarning("Emby Bridge: no file details from Emby for \"{Name}\": {Message}", video.Name, ex.Message);
+            var fault = await DiagnoseAsync(ex).ConfigureAwait(false);
+            _logger.LogWarning("Emby Bridge: Emby cannot play \"{Name}\" ({Fault}): {Message}", video.Name, fault, ex.Message);
 
             // Inspecting would go through the same server, so earlier details are the better bet.
-            return _streams.GetMediaStreams(new MediaStreamQuery { ItemId = video.Id })
-                .Any(s => s.Type == MediaStreamType.Video);
+            return (_streams.GetMediaStreams(new MediaStreamQuery { ItemId = video.Id }).Any(s => s.Type == MediaStreamType.Video), fault);
         }
     }
 
-    private Task<Details> GetAsync(string embyId)
+    private async Task<PlaybackFault> DiagnoseAsync(Exception ex)
+    {
+        if (ex is not ConnectClient.ConnectException { StatusCode: HttpStatusCode.Unauthorized or HttpStatusCode.NotFound } refusal)
+        {
+            return PlaybackFault.Down;
+        }
+
+        // Reverse proxies also answer "not found" when the server behind them is stopped.
+        var c = Plugin.Instance!.Configuration;
+        if (c.IsServerLinked && !await _connect.IsEmbyAsync(c.ServerUrl, TimeSpan.FromSeconds(3)).ConfigureAwait(false))
+        {
+            return PlaybackFault.Down;
+        }
+
+        return refusal.StatusCode == HttpStatusCode.NotFound ? PlaybackFault.Gone : PlaybackFault.Login;
+    }
+
+    private Task<Details> GetAsync(string embyId) => GetAsync(embyId, DetailsLifetime);
+
+    private Task<Details> GetAsync(string embyId, TimeSpan maxAge)
     {
         // One request per title, however many players and helpers ask at the same moment.
         lock (_details)
         {
             var now = DateTime.UtcNow;
-            if (_details.TryGetValue(embyId, out var known) && known.Expires > now && !known.Task.IsFaulted && !known.Task.IsCanceled)
+            if (_details.TryGetValue(embyId, out var known) && (known.Asked + maxAge > now || !known.Task.IsCompleted) && !known.Task.IsFaulted && !known.Task.IsCanceled)
             {
                 return known.Task;
             }
@@ -127,7 +169,7 @@ public sealed class PlaybackDetails : IDisposable
             {
                 foreach (var (key, value) in _details.ToList())
                 {
-                    if (value.Expires <= now)
+                    if (value.Asked + DetailsLifetime <= now)
                     {
                         _details.Remove(key);
                     }
@@ -135,7 +177,7 @@ public sealed class PlaybackDetails : IDisposable
             }
 
             var task = FetchAsync(embyId);
-            _details[embyId] = (now + DetailsLifetime, task);
+            _details[embyId] = (now, task);
             return task;
         }
     }
@@ -143,9 +185,25 @@ public sealed class PlaybackDetails : IDisposable
     private async Task<Details> FetchAsync(string embyId)
     {
         using var timeout = new CancellationTokenSource(DetailsTimeout);
-        var item = await WithRenewalAsync(
-            (c, token) => _connect.GetPlayableItemAsync(c.ServerUrl, c.LocalUserId, token, embyId, c.DeviceId, timeout.Token),
-            timeout.Token).ConfigureAwait(false);
+        PlayableItem item;
+        var pause = 500;
+        while (true)
+        {
+            try
+            {
+                item = await WithRenewalAsync(
+                    (c, token) => _connect.GetPlayableItemAsync(c.ServerUrl, c.LocalUserId, token, embyId, c.DeviceId, timeout.Token),
+                    timeout.Token).ConfigureAwait(false);
+                break;
+            }
+            catch (Exception ex) when (ex is HttpRequestException
+                || (ex is ConnectClient.ConnectException refusal && (int)refusal.StatusCode is < 400 or >= 500))
+            {
+                // A hiccup or a restart: worth another try within the time allowed.
+                await Task.Delay(pause, timeout.Token).ConfigureAwait(false);
+                pause *= 2;
+            }
+        }
 
         var external = new List<(string Path, int Index, string Extension)>();
         var sourceId = item.MediaSources.Count > 0 ? item.MediaSources[0].Id ?? string.Empty : string.Empty;

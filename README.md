@@ -84,6 +84,21 @@ the stream list) are still inspected.
 
 The file details and sound preference can be switched off on the plugin's page.
 
+### When Emby is unavailable
+
+Pressing play first asks Emby about the title. If it cannot play, Jellyfin shows a short
+message as a video, so every app can display it:
+
+- **Emby isn't responding**, after about 6 seconds of trying
+- **Emby Bridge needs signing in**, when the sign-in is refused or was removed
+- **No longer available**, when the title is gone from Emby
+
+Watching the message does not change the title's watched status or resume position. The
+next press of play tries Emby again.
+
+If the connection drops during playback, the relay reconnects for up to a minute and carries
+on from the same byte. Short dropouts are hidden by the player's buffer.
+
 ### Stream links
 
 Each `.strm` link carries a signature, so an item cannot be streamed by guessing its id.

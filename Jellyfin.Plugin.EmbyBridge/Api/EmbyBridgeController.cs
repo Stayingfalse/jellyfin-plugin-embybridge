@@ -2,13 +2,13 @@ using System;
 using System.Collections.Generic;
 using System.Linq;
 using System.Net;
-using System.Net.Http;
 using System.Net.Mime;
 using System.Threading;
 using System.Threading.Tasks;
 using Jellyfin.Plugin.EmbyBridge.Configuration;
 using Jellyfin.Plugin.EmbyBridge.EmbyConnect;
 using Jellyfin.Plugin.EmbyBridge.EmbyConnect.Models;
+using Jellyfin.Plugin.EmbyBridge.Playback;
 using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Http;
 using Microsoft.AspNetCore.Mvc;
@@ -33,7 +33,7 @@ public class EmbyBridgeController : ControllerBase
 
     private readonly ConnectClient _connect;
     private readonly EmbySession _session;
-    private readonly IHttpClientFactory _httpClientFactory;
+    private readonly StreamRelay _relay;
     private readonly ILogger<EmbyBridgeController> _logger;
 
     /// <summary>
@@ -41,17 +41,17 @@ public class EmbyBridgeController : ControllerBase
     /// </summary>
     /// <param name="connect">The Emby Connect client.</param>
     /// <param name="session">Renews the Emby session when its token is rejected.</param>
-    /// <param name="httpClientFactory">The HTTP client factory (for the stream relay).</param>
+    /// <param name="relay">Passes videos on to players.</param>
     /// <param name="logger">The logger.</param>
     public EmbyBridgeController(
         ConnectClient connect,
         EmbySession session,
-        IHttpClientFactory httpClientFactory,
+        StreamRelay relay,
         ILogger<EmbyBridgeController> logger)
     {
         _connect = connect;
         _session = session;
-        _httpClientFactory = httpClientFactory;
+        _relay = relay;
         _logger = logger;
     }
 
@@ -350,82 +350,7 @@ public class EmbyBridgeController : ControllerBase
             return;
         }
 
-        HttpResponseMessage upstream;
-        try
-        {
-            var token = c.AccessToken;
-            upstream = await OpenUpstreamAsync(c, itemId, token, cancellationToken).ConfigureAwait(false);
-            if (upstream.StatusCode == HttpStatusCode.Unauthorized)
-            {
-                upstream.Dispose();
-                await _session.RenewAsync(token, cancellationToken).ConfigureAwait(false);
-                upstream = await OpenUpstreamAsync(c, itemId, c.AccessToken, cancellationToken).ConfigureAwait(false);
-            }
-        }
-        catch (Exception ex) when (ex is ConnectClient.ConnectException or HttpRequestException)
-        {
-            _logger.LogWarning(ex, "Emby Bridge: could not open the stream for item {ItemId}", itemId);
-            Response.StatusCode = StatusCodes.Status502BadGateway;
-            return;
-        }
-
-        using (upstream)
-        {
-            await RelayAsync(upstream, cancellationToken).ConfigureAwait(false);
-        }
-    }
-
-    private async Task<HttpResponseMessage> OpenUpstreamAsync(
-        PluginConfiguration c, string itemId, string token, CancellationToken cancellationToken)
-    {
-        var target = $"{c.ServerUrl}/emby/Videos/{Uri.EscapeDataString(itemId)}/stream?Static=true";
-        using var request = new HttpRequestMessage(HttpMethod.Get, target);
-        request.Headers.TryAddWithoutValidation("X-Emby-Token", token);
-        if (Request.Headers.TryGetValue("Range", out var range) && !string.IsNullOrEmpty(range))
-        {
-            request.Headers.TryAddWithoutValidation("Range", range.ToString());
-        }
-
-        return await _httpClientFactory.CreateClient()
-            .SendAsync(request, HttpCompletionOption.ResponseHeadersRead, cancellationToken)
-            .ConfigureAwait(false);
-    }
-
-    private async Task RelayAsync(HttpResponseMessage upstream, CancellationToken cancellationToken)
-    {
-        Response.StatusCode = (int)upstream.StatusCode;
-        if (upstream.Content.Headers.ContentType is not null)
-        {
-            Response.ContentType = upstream.Content.Headers.ContentType.ToString();
-        }
-
-        if (upstream.Content.Headers.ContentLength is { } len)
-        {
-            Response.ContentLength = len;
-        }
-
-        if (upstream.Content.Headers.ContentRange is not null)
-        {
-            Response.Headers["Content-Range"] = upstream.Content.Headers.ContentRange.ToString();
-        }
-
-        if (upstream.Headers.AcceptRanges.Count > 0)
-        {
-            Response.Headers["Accept-Ranges"] = string.Join(", ", upstream.Headers.AcceptRanges);
-        }
-        else
-        {
-            Response.Headers["Accept-Ranges"] = "bytes";
-        }
-
-        try
-        {
-            await upstream.Content.CopyToAsync(Response.Body, cancellationToken).ConfigureAwait(false);
-        }
-        catch (OperationCanceledException)
-        {
-            // Client seeked or stopped playback — normal, nothing to do.
-        }
+        await _relay.RunAsync(itemId, HttpContext, cancellationToken).ConfigureAwait(false);
     }
 
     // ------------------------------------------------------------------ shared
