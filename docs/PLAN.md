@@ -55,8 +55,9 @@ everything else.
   scrapes series art + episode titles/plots/thumbnails from the provider ids. This is
   the only sane choice at ~221k episodes: ~243k light files, zero image pulls, instead
   of ~720k files + 221k image downloads hammering the source.
-- **Paced + incremental:** one request at a time, a short delay between pages, and
-  existing `.strm`/`tvshow.nfo` are skipped so re-runs only add new episodes.
+- **Paced + incremental:** listing is one request at a time (200 items) with a short delay
+  and retries. Links and metadata for all libraries come first; artwork follows, resized by
+  the server, 4 downloads at a time. Files that exist are kept, so re-runs only add.
 - Episodes stream through the same relay (`/Videos/{id}/stream?Static=true`), verified
   to return HTTP 206 for an episode item — no relay changes needed.
 - **Caveat to keep in mind:** bridging a ~221k-episode library means Jellyfin itself

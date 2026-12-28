@@ -1,3 +1,4 @@
+using System;
 using System.Collections.Generic;
 using System.Text.Json.Serialization;
 
@@ -175,8 +176,8 @@ public class ServerView
     public string? CollectionType { get; set; }
 }
 
-/// <summary>A movie item from Users/{id}/Items (with the Fields requested in sync).</summary>
-public class MovieItem
+/// <summary>The details movies and series have in common.</summary>
+public abstract class TitleItem
 {
     /// <summary>Gets or sets the server item id.</summary>
     [JsonPropertyName("Id")]
@@ -210,10 +211,6 @@ public class MovieItem
     [JsonPropertyName("OfficialRating")]
     public string? OfficialRating { get; set; }
 
-    /// <summary>Gets or sets the runtime in ticks (100ns units).</summary>
-    [JsonPropertyName("RunTimeTicks")]
-    public long? RunTimeTicks { get; set; }
-
     /// <summary>Gets or sets the image tags (presence of "Primary" means a poster exists).</summary>
     [JsonPropertyName("ImageTags")]
     public Dictionary<string, string> ImageTags { get; set; } = new();
@@ -223,24 +220,17 @@ public class MovieItem
     public List<string> BackdropImageTags { get; set; } = new();
 }
 
-/// <summary>A series item from Users/{id}/Items (IncludeItemTypes=Series).</summary>
-public class SeriesItem
+/// <summary>A movie, with the fields the sync uses.</summary>
+public class MovieItem : TitleItem
 {
-    /// <summary>Gets or sets the series id.</summary>
-    [JsonPropertyName("Id")]
-    public string? Id { get; set; }
+    /// <summary>Gets or sets the runtime in ticks (100ns units).</summary>
+    [JsonPropertyName("RunTimeTicks")]
+    public long? RunTimeTicks { get; set; }
+}
 
-    /// <summary>Gets or sets the series title.</summary>
-    [JsonPropertyName("Name")]
-    public string? Name { get; set; }
-
-    /// <summary>Gets or sets the first-air year.</summary>
-    [JsonPropertyName("ProductionYear")]
-    public int? ProductionYear { get; set; }
-
-    /// <summary>Gets or sets the external provider ids (Imdb, Tmdb, Tvdb, …).</summary>
-    [JsonPropertyName("ProviderIds")]
-    public Dictionary<string, string> ProviderIds { get; set; } = new();
+/// <summary>A series, with the fields the sync uses.</summary>
+public class SeriesItem : TitleItem
+{
 }
 
 /// <summary>An episode item from Users/{id}/Items (IncludeItemTypes=Episode).</summary>
@@ -269,6 +259,14 @@ public class EpisodeItem
     /// <summary>Gets or sets the episode number within the season (IndexNumber).</summary>
     [JsonPropertyName("IndexNumber")]
     public int? IndexNumber { get; set; }
+
+    /// <summary>Gets or sets the plot summary.</summary>
+    [JsonPropertyName("Overview")]
+    public string? Overview { get; set; }
+
+    /// <summary>Gets or sets the first air date.</summary>
+    [JsonPropertyName("PremiereDate")]
+    public DateTime? PremiereDate { get; set; }
 }
 
 /// <summary>A paged items envelope (from Users/{id}/Items and Users/{id}/Views).</summary>

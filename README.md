@@ -58,6 +58,16 @@ sync runs from **Dashboard → Scheduled Tasks → "Emby Bridge: Sync libraries"
 Then add **two** Jellyfin libraries: a *Movies* library on the `Movies` subfolder of the
 sync directory and a *Shows* library on its `Shows` subfolder.
 
+### Large libraries
+
+A sync writes links and metadata for everything first, then fetches artwork as screen-sized
+copies, a few at a time. Titles can be played as soon as Jellyfin has scanned them, before
+their artwork arrives. An interrupted sync carries on where it left off.
+
+Series and episode details come from Emby too, so both libraries can have internet metadata
+providers switched off, which keeps scans of large libraries fast. Leave chapter image and
+trickplay extraction off: they would read every video from Emby.
+
 ### Stream links
 
 Each `.strm` link carries a signature, so an item cannot be streamed by guessing its id.

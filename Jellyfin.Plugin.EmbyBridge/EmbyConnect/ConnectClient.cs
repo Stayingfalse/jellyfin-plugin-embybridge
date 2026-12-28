@@ -236,25 +236,7 @@ public class ConnectClient
         return Deserialize<ItemsResult<T>>(body, "items");
     }
 
-    /// <summary>Fetches one page of movies from a library (ParentId), with the sync Fields.</summary>
-    /// <param name="serverUrl">The target server base URL.</param>
-    /// <param name="localUserId">The local user id.</param>
-    /// <param name="accessToken">The local access token.</param>
-    /// <param name="parentId">The library (view) id.</param>
-    /// <param name="startIndex">The page offset.</param>
-    /// <param name="limit">The page size.</param>
-    /// <param name="deviceId">The stable device id.</param>
-    /// <param name="cancellationToken">A cancellation token.</param>
-    /// <returns>A page of movies plus the total record count.</returns>
-    public Task<ItemsResult<MovieItem>> GetMoviesPageAsync(
-        string serverUrl, string localUserId, string accessToken, string parentId,
-        int startIndex, int limit, string deviceId, CancellationToken cancellationToken)
-        => GetItemsPageAsync<MovieItem>(
-            serverUrl, localUserId, accessToken, parentId, "Movie",
-            "Overview,Genres,ProductionYear,ProviderIds,CommunityRating,OfficialRating,RunTimeTicks",
-            startIndex, limit, deviceId, cancellationToken);
-
-    /// <summary>Downloads an image to a file. Returns false (no throw) when absent.</summary>
+    /// <summary>Downloads an image to a file. Returns false (no throw) when there is none.</summary>
     /// <param name="absoluteUrl">The full image URL on the target server.</param>
     /// <param name="accessToken">The local access token.</param>
     /// <param name="deviceId">The stable device id.</param>
@@ -271,14 +253,33 @@ public class ConnectClient
         var client = _httpClientFactory.CreateClient();
         using var response = await client.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, cancellationToken)
             .ConfigureAwait(false);
-        if (!response.IsSuccessStatusCode)
+        if (response.StatusCode == HttpStatusCode.NotFound)
         {
-            _logger.LogDebug("Image {Url} -> {Status}", absoluteUrl, (int)response.StatusCode);
             return false;
         }
 
-        await using var fs = File.Create(destFile);
-        await response.Content.CopyToAsync(fs, cancellationToken).ConfigureAwait(false);
+        if (!response.IsSuccessStatusCode)
+        {
+            throw new ConnectException(response.StatusCode, $"image returned {(int)response.StatusCode}");
+        }
+
+        // Written under another name first, so a cut-off download is not taken for the image.
+        var partial = destFile + ".part";
+        try
+        {
+            await using (var fs = File.Create(partial))
+            {
+                await response.Content.CopyToAsync(fs, cancellationToken).ConfigureAwait(false);
+            }
+
+            File.Move(partial, destFile, overwrite: true);
+        }
+        catch
+        {
+            File.Delete(partial);
+            throw;
+        }
+
         return true;
     }
 
