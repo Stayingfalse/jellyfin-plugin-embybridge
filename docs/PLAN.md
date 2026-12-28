@@ -228,9 +228,9 @@ Full v1 pipeline validated live 2026-12 (same account):
 - Picture-based subtitles (PGS) without reading the whole video.
 
 ## Build & deploy handoff
-- Release: raise the version, run `docs/package.sh "What changed"`, attach `dist/*.zip` and
-  `dist/manifest.json` to a GitHub release tagged `v<version>`. Every release needs a manifest:
-  Jellyfin reads the one of the latest release.
+- Release: raise the version, run `docs/package.sh "What changed"`, commit and push `releases/`.
+  Jellyfin reads the manifest from this branch; keep the branch, or move the address with it
+  (README, `docs/package.sh`, and the repository setting of each server).
 - Build: `dotnet publish -c Release` → `Jellyfin.Plugin.EmbyBridge.dll` (the deliverable).
 - Deploy (other workstream): drop the `.dll` (+ `meta.json`) into Jellyfin's
   `config/plugins/EmbyBridge/` (Docker: the mapped plugins volume), restart Jellyfin.

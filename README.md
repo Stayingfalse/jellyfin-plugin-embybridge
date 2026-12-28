@@ -33,7 +33,7 @@ gotchas and the v2 roadmap.
 In Jellyfin 12.4, open **Dashboard → Plugins → Manage repositories**, add
 
 ```
-https://github.com/Stayingfalse/jellyfin-plugin-embybridge/releases/latest/download/manifest.json
+https://raw.githubusercontent.com/Stayingfalse/jellyfin-plugin-embybridge/claude/jellyfin-12.4/releases/manifest.json
 ```
 
 then install **Emby Bridge** from the catalogue and restart Jellyfin. New versions are installed

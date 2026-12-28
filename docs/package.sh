@@ -1,14 +1,13 @@
 #!/usr/bin/env bash
 # Packs a release for Jellyfin's plugin catalogue: a zip and a manifest.json that lists it on
-# top of the versions already published. Usage: docs/package.sh "What changed" [output folder]
-# Attach both files to a GitHub release tagged v<version>; Jellyfin reads the manifest from
-# https://github.com/Stayingfalse/jellyfin-plugin-embybridge/releases/latest/download/manifest.json
+# top of the versions already there. Usage: docs/package.sh "What changed" [output folder]
+# Commit and push the result: Jellyfin reads releases/manifest.json from this branch.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 changelog=$1
-out=$(realpath -m "${2:-dist}")
-repo=https://github.com/Stayingfalse/jellyfin-plugin-embybridge
-: "${DOWNLOADS:=$repo/releases/download}" "${PUBLISHED:=$repo/releases/latest/download/manifest.json}"
+out=$(realpath -m "${2:-releases}")
+: "${DOWNLOADS:=https://raw.githubusercontent.com/Stayingfalse/jellyfin-plugin-embybridge/claude/jellyfin-12.4/releases}"
+mkdir -p "$out"
 version=$(jq -r .version meta.json)
 zip=emby-bridge_$version.zip
 
@@ -17,16 +16,10 @@ dotnet publish Jellyfin.Plugin.EmbyBridge -c Release -o "$out/build" --nologo -v
 (cd "$out/build" && python3 -m zipfile -c "$out/$zip" Jellyfin.Plugin.EmbyBridge.dll)
 rm -rf "$out/build"
 
-# Only a missing manifest means "first release"; any other failure must not drop old versions.
-status=$(curl -sSL -o "$out/previous.json" -w '%{http_code}' "$PUBLISHED")
-case $status in
-    200) ;;
-    404) echo '[]' > "$out/previous.json" ;;
-    *) echo "Could not read the published manifest ($status)" >&2; exit 1 ;;
-esac
-
+[ -f "$out/manifest.json" ] || echo '[]' > "$out/manifest.json"
+mv "$out/manifest.json" "$out/previous.json"
 jq --slurpfile old "$out/previous.json" --arg changelog "$changelog" \
-    --arg url "$DOWNLOADS/v$version/$zip" --arg sum "$(md5sum "$out/$zip" | cut -d' ' -f1)" \
+    --arg url "$DOWNLOADS/$zip" --arg sum "$(md5sum "$out/$zip" | cut -d' ' -f1)" \
     --arg now "$(date -u +%FT%TZ)" '
     [{guid, name, overview, description, owner, category,
       versions: ([{version, changelog: $changelog, targetAbi, sourceUrl: $url, checksum: $sum, timestamp: $now}]
