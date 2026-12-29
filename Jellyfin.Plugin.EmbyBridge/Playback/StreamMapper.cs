@@ -91,6 +91,31 @@ public static class StreamMapper
     /// <returns>"ass" or "srt".</returns>
     public static string SubtitleExtension(string? codec) => Is(codec, "ass") || Is(codec, "ssa") ? "ass" : "srt";
 
+    /// <summary>Maps the sound of an audiobook. A cover or a chapter track in the file is left out.</summary>
+    /// <param name="item">The Emby item.</param>
+    /// <param name="streams">The mapped streams.</param>
+    /// <returns>Null when mapped, otherwise the reason to inspect the file.</returns>
+    public static string? TryMapAudio(PlayableItem item, out List<MediaStream> streams)
+    {
+        streams = new List<MediaStream>();
+        if (item.MediaSources.Count != 1)
+        {
+            return $"{item.MediaSources.Count} versions";
+        }
+
+        var source = item.MediaSources[0];
+        if (string.IsNullOrEmpty(source.Container) || string.IsNullOrEmpty(source.Id) || source.RunTimeTicks is null or <= 0)
+        {
+            return "incomplete file details";
+        }
+
+        streams.AddRange(source.MediaStreams
+            .Where(s => !s.IsExternal && Is(s.Type, "Audio") && !string.IsNullOrEmpty(s.Codec))
+            .OrderBy(s => s.Index)
+            .Select(s => Map(s, MediaStreamType.Audio)));
+        return streams.Count == 0 ? "no usable sound" : null;
+    }
+
     private static bool NeedsInspection(EmbyMediaStream video)
     {
         var hdr = $"{video.VideoRange} {video.ExtendedVideoType} {video.CodecTag} {video.Profile}";

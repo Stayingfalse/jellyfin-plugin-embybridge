@@ -10,6 +10,7 @@ using System.Text;
 using System.Threading;
 using System.Threading.Tasks;
 using Jellyfin.Database.Implementations.Enums;
+using Jellyfin.Plugin.EmbyBridge.Books;
 using Jellyfin.Plugin.EmbyBridge.EmbyConnect;
 using Jellyfin.Plugin.EmbyBridge.EmbyConnect.Models;
 using MediaBrowser.Common.Configuration;
@@ -81,7 +82,17 @@ public sealed class PlaybackDetails : IDisposable
     /// <param name="item">The Jellyfin item.</param>
     /// <returns>The Emby item id.</returns>
     public static string? GetEmbyId(BaseItem? item)
-        => item is Video { IsShortcut: true } video ? StreamLink.TryGetItemId(video.ShortcutPath) : null;
+        => GetLink(item) is { } link ? StreamLink.TryGetItemId(link) : null;
+
+    /// <summary>Gets the link behind a library item.</summary>
+    /// <param name="item">The Jellyfin item.</param>
+    /// <returns>The link, or null when the item is no link.</returns>
+    public static string? GetLink(BaseItem? item) => item switch
+    {
+        Video { IsShortcut: true } => item.ShortcutPath,
+        AudioBook => BookFolder.ReadLink(item.Path),
+        _ => null
+    };
 
     /// <summary>Gets whether the plugin created an item, but its link stopped working (signed out since).</summary>
     /// <param name="item">The Jellyfin item.</param>
@@ -96,7 +107,7 @@ public sealed class PlaybackDetails : IDisposable
     /// <summary>
     /// Checks that Emby can play a title, and stores the file's current details on the Jellyfin item.
     /// </summary>
-    /// <param name="video">The Jellyfin item.</param>
+    /// <param name="item">The Jellyfin item.</param>
     /// <param name="embyId">Its Emby id.</param>
     /// <param name="pressedPlay">True when someone is about to watch, so the answer must be fresh.</param>
     /// <param name="cancellationToken">A cancellation token.</param>
@@ -105,7 +116,7 @@ public sealed class PlaybackDetails : IDisposable
     /// Fault: why Emby cannot play it, if so.
     /// </returns>
     public async Task<(bool Ready, PlaybackFault? Fault)> EnsureAsync(
-        Video video, string embyId, bool pressedPlay, CancellationToken cancellationToken)
+        BaseItem item, string embyId, bool pressedPlay, CancellationToken cancellationToken)
     {
         try
         {
@@ -119,20 +130,21 @@ public sealed class PlaybackDetails : IDisposable
             if (details.InspectReason is not null)
             {
                 _logger.LogInformation(
-                    "Emby Bridge: letting Jellyfin inspect \"{Name}\": {Reason}", video.Name, details.InspectReason);
+                    "Emby Bridge: letting Jellyfin inspect \"{Name}\": {Reason}", item.Name, details.InspectReason);
                 return (false, null);
             }
 
-            await SaveAsync(video, details, cancellationToken).ConfigureAwait(false);
+            await SaveAsync(item, details, cancellationToken).ConfigureAwait(false);
             return (true, null);
         }
         catch (Exception ex) when (ex is not OperationCanceledException || !cancellationToken.IsCancellationRequested)
         {
             var fault = await DiagnoseAsync(ex).ConfigureAwait(false);
-            _logger.LogWarning("Emby Bridge: Emby cannot play \"{Name}\" ({Fault}): {Message}", video.Name, fault, ex.Message);
+            _logger.LogWarning("Emby Bridge: Emby cannot play \"{Name}\" ({Fault}): {Message}", item.Name, fault, ex.Message);
 
             // Inspecting would go through the same server, so earlier details are the better bet.
-            return (_streams.GetMediaStreams(new MediaStreamQuery { ItemId = video.Id }).Any(s => s.Type == MediaStreamType.Video), fault);
+            var needed = item is Video ? MediaStreamType.Video : MediaStreamType.Audio;
+            return (_streams.GetMediaStreams(new MediaStreamQuery { ItemId = item.Id }).Any(s => s.Type == needed), fault);
         }
     }
 
@@ -208,7 +220,8 @@ public sealed class PlaybackDetails : IDisposable
 
         var external = new List<(string Path, int Index, string Extension)>();
         var sourceId = item.MediaSources.Count > 0 ? item.MediaSources[0].Id ?? string.Empty : string.Empty;
-        var reason = StreamMapper.TryMap(
+        List<MediaStream> streams;
+        var reason = item.Type == "Audio" ? StreamMapper.TryMapAudio(item, out streams) : StreamMapper.TryMap(
             item,
             (index, extension) =>
             {
@@ -216,7 +229,7 @@ public sealed class PlaybackDetails : IDisposable
                 external.Add((path, index, extension));
                 return path;
             },
-            out var streams);
+            out streams);
         if (reason is not null)
         {
             return new Details(sourceId, reason, streams, external, null, null, null, null, Segments(item));
@@ -227,12 +240,12 @@ public sealed class PlaybackDetails : IDisposable
             sourceId, null, streams, external, source.Container!.ToLowerInvariant(), source.Size, source.Bitrate, source.RunTimeTicks, Segments(item));
     }
 
-    private async Task SaveAsync(Video video, Details details, CancellationToken cancellationToken)
+    private async Task SaveAsync(BaseItem item, Details details, CancellationToken cancellationToken)
     {
         await _saveLock.WaitAsync(cancellationToken).ConfigureAwait(false);
         try
         {
-            var existing = _streams.GetMediaStreams(new MediaStreamQuery { ItemId = video.Id });
+            var existing = _streams.GetMediaStreams(new MediaStreamQuery { ItemId = item.Id });
 
             // Copies: the cached list is shared, and positions differ per item.
             var streams = details.Streams.ToList();
@@ -246,24 +259,28 @@ public sealed class PlaybackDetails : IDisposable
 
             var bitrate = details.Bitrate is > 0 and <= int.MaxValue ? (int?)details.Bitrate : null;
             if (Fingerprint(existing) == Fingerprint(streams)
-                && video.RunTimeTicks == details.RunTimeTicks
-                && video.Size == details.Size
-                && string.Equals(video.Container, details.Container, StringComparison.Ordinal))
+                && item.RunTimeTicks == details.RunTimeTicks
+                && item.Size == details.Size
+                && string.Equals(item.Container, details.Container, StringComparison.Ordinal))
             {
                 return;
             }
 
-            var picture = streams.First(s => s.Type == MediaStreamType.Video);
-            video.Container = details.Container;
-            video.Size = details.Size;
-            video.TotalBitrate = bitrate;
-            video.RunTimeTicks = details.RunTimeTicks;
-            video.Width = picture.Width ?? 0;
-            video.Height = picture.Height ?? 0;
-            video.DefaultVideoStreamIndex = picture.Index;
-            video.HasSubtitles = streams.Any(s => s.Type == MediaStreamType.Subtitle);
-            _streams.SaveMediaStreams(video.Id, streams, cancellationToken);
-            await video.UpdateToRepositoryAsync(ItemUpdateType.MetadataImport, cancellationToken).ConfigureAwait(false);
+            item.Container = details.Container;
+            item.Size = details.Size;
+            item.TotalBitrate = bitrate;
+            item.RunTimeTicks = details.RunTimeTicks;
+            if (item is Video video)
+            {
+                var picture = streams.First(s => s.Type == MediaStreamType.Video);
+                video.Width = picture.Width ?? 0;
+                video.Height = picture.Height ?? 0;
+                video.DefaultVideoStreamIndex = picture.Index;
+                video.HasSubtitles = streams.Any(s => s.Type == MediaStreamType.Subtitle);
+            }
+
+            _streams.SaveMediaStreams(item.Id, streams, cancellationToken);
+            await item.UpdateToRepositoryAsync(ItemUpdateType.MetadataImport, cancellationToken).ConfigureAwait(false);
         }
         finally
         {

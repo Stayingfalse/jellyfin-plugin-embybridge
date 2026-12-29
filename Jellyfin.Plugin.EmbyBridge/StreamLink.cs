@@ -15,14 +15,18 @@ public static class StreamLink
     /// <summary>The path all links share.</summary>
     public const string RoutePrefix = "/EmbyBridge/Stream/";
 
+    // Emby serves sound from another address than video, so the link has to say which it is.
+    private const string AudioMark = "&type=audio";
+
     private static readonly object SecretLock = new();
 
     /// <summary>Builds the signed link for an item.</summary>
     /// <param name="baseUrl">This Jellyfin server's base URL, without a trailing slash.</param>
     /// <param name="itemId">The remote Emby item id.</param>
+    /// <param name="audio">Whether the item is sound only.</param>
     /// <returns>The link.</returns>
-    public static string Build(string baseUrl, string itemId)
-        => $"{baseUrl}{RoutePrefix}{Uri.EscapeDataString(itemId)}?sig={Sign(EnsureSecret(), itemId)}";
+    public static string Build(string baseUrl, string itemId, bool audio = false)
+        => $"{baseUrl}{RoutePrefix}{Uri.EscapeDataString(itemId)}?sig={Sign(EnsureSecret(), itemId)}{(audio ? AudioMark : string.Empty)}";
 
     /// <summary>Reads the item id from one of this plugin's links.</summary>
     /// <param name="link">A link, such as the content of a .strm file.</param>
@@ -43,7 +47,7 @@ public static class StreamLink
         }
 
         var itemId = Uri.UnescapeDataString(rest[..query]);
-        return IsValid(itemId, rest[(query + 5)..]) ? itemId : null;
+        return IsValid(itemId, rest[(query + 5)..].Split('&')[0]) ? itemId : null;
     }
 
     /// <summary>Gets the item id from a link whatever its signature. Never use it to grant access.</summary>

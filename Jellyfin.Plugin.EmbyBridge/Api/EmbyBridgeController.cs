@@ -392,11 +392,12 @@ public class EmbyBridgeController : ControllerBase
     /// </summary>
     /// <param name="itemId">The remote Emby item id.</param>
     /// <param name="sig">The link's signature.</param>
+    /// <param name="type">"audio" for an audiobook.</param>
     /// <param name="cancellationToken">A cancellation token.</param>
     /// <returns>A task that completes when the response has been streamed.</returns>
     [AllowAnonymous]
     [HttpGet("Stream/{itemId}")]
-    public async Task Stream(string itemId, [FromQuery] string? sig, CancellationToken cancellationToken)
+    public async Task Stream(string itemId, [FromQuery] string? sig, [FromQuery] string? type, CancellationToken cancellationToken)
     {
         if (!StreamLink.IsValid(itemId, sig))
         {
@@ -411,7 +412,7 @@ public class EmbyBridgeController : ControllerBase
             return;
         }
 
-        await _relay.RunAsync(itemId, HttpContext, cancellationToken).ConfigureAwait(false);
+        await _relay.RunAsync(itemId, type == "audio", HttpContext, cancellationToken).ConfigureAwait(false);
     }
 
     // ------------------------------------------------------------------ shared

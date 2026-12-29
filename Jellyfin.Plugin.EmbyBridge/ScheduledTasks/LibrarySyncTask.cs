@@ -10,6 +10,8 @@ using System.Text;
 using System.Threading;
 using System.Threading.Tasks;
 using System.Xml.Linq;
+using System.Text.RegularExpressions;
+using Jellyfin.Plugin.EmbyBridge.Books;
 using Jellyfin.Plugin.EmbyBridge.Configuration;
 using Jellyfin.Plugin.EmbyBridge.EmbyConnect;
 using Jellyfin.Plugin.EmbyBridge.EmbyConnect.Models;
@@ -24,8 +26,8 @@ namespace Jellyfin.Plugin.EmbyBridge.ScheduledTasks;
 /// Movies: folder-per-movie (.strm + movie.nfo + artwork). TV: series folders with a
 /// tvshow.nfo (provider ids) and SxxEyy .strm files per episode — lean, no per-episode
 /// artwork. Most runs fetch only what changed on Emby; about once a week everything is
-/// compared, which also removes what is gone. No media is downloaded. Movies and TV go to
-/// separate subfolders, because a Jellyfin library only recognises one of the two. Links and metadata for everything are
+/// compared, which also removes what is gone. No media is downloaded. Movies, TV and audiobooks go to
+/// separate subfolders, because a Jellyfin library only recognises one of them. Links and metadata for everything are
 /// written first, so all titles are playable early; artwork, the slow part, follows.
 /// </summary>
 public class LibrarySyncTask : IScheduledTask
@@ -35,6 +37,11 @@ public class LibrarySyncTask : IScheduledTask
 
     /// <summary>The subfolder of the sync directory that holds TV series.</summary>
     public const string ShowsFolder = "Shows";
+
+    /// <summary>The subfolder of the sync directory that holds audiobooks.</summary>
+    public const string BooksFolder = "Audiobooks";
+
+    private const string AudioType = "Audio";
 
     private const int PageSize = 200;
     private const int PageDelayMs = 150; // gentle pacing between pages
@@ -65,7 +72,7 @@ public class LibrarySyncTask : IScheduledTask
     private static readonly TimeSpan Overlap = TimeSpan.FromDays(1);
 
     private static readonly HashSet<string> OwnFiles =
-        new(StringComparer.Ordinal) { "movie.nfo", "tvshow.nfo", "poster.jpg", "fanart.jpg" };
+        new(StringComparer.Ordinal) { "movie.nfo", "tvshow.nfo", "poster.jpg", "fanart.jpg", BookFolder.BookFile };
 
     private const string MetadataFields =
         "Overview,Genres,ProductionYear,ProviderIds,CommunityRating,OfficialRating,RunTimeTicks";
@@ -232,9 +239,12 @@ public class LibrarySyncTask : IScheduledTask
         foreach (var lib in run.Config.SelectedLibraryIds)
         {
             var view = views.FirstOrDefault(v => string.Equals(v.Id, lib, StringComparison.OrdinalIgnoreCase));
-            string[] types = string.Equals(view?.CollectionType, "tvshows", StringComparison.OrdinalIgnoreCase)
-                ? ["Series", "Episode"]
-                : ["Movie"];
+            string[] types = view?.CollectionType?.ToLowerInvariant() switch
+            {
+                "tvshows" => ["Series", "Episode"],
+                "audiobooks" or "books" => [AudioType],
+                _ => ["Movie"]
+            };
             foreach (var type in types)
             {
                 var key = lib + "|" + type;
@@ -255,12 +265,24 @@ public class LibrarySyncTask : IScheduledTask
             var filter = "MinDateLastSaved=" + Uri.EscapeDataString(since);
             foreach (var (lib, type) in libraries)
             {
+                if (type == AudioType)
+                {
+                    // Whether a book is in parts shows only in the whole list, which is short.
+                    var changed = await FetchPageAsync<CountProbe>(run.Config, lib, type, string.Empty, filter, 0, 0, ct).ConfigureAwait(false);
+                    if (changed.TotalRecordCount > 0 || counts[lib + "|" + type] != state.Counts[lib + "|" + type])
+                    {
+                        await SyncBooksAsync(run, lib, ct).ConfigureAwait(false);
+                    }
+
+                    continue;
+                }
+
                 await SyncTypeAsync(run, lib, type, filter, ct).ConfigureAwait(false);
                 await AddNewSeriesEpisodesAsync(run, ct).ConfigureAwait(false);
             }
 
             // The libraries grew by more than Emby listed: do not trust the list.
-            foreach (var type in libraries.GroupBy(x => x.Type))
+            foreach (var type in libraries.Where(x => x.Type != AudioType).GroupBy(x => x.Type))
             {
                 var missed = type.Sum(x => counts[x.Id + "|" + x.Type] - state.Counts[x.Id + "|" + x.Type]) - run.UnfamiliarCount(type.Key);
                 if (missed > 0)
@@ -291,6 +313,7 @@ public class LibrarySyncTask : IScheduledTask
 
     private Task SyncTypeAsync(SyncRun run, string lib, string type, string filter, CancellationToken ct) => type switch
     {
+        AudioType => SyncBooksAsync(run, lib, ct),
         "Series" => ForEachItemAsync<SeriesItem>(
             run, lib, type, MetadataFields, filter, null, x => WriteSeriesAsync(run, x, ct), ct),
         "Episode" => ForEachItemAsync<EpisodeItem>(
@@ -483,6 +506,160 @@ public class LibrarySyncTask : IScheduledTask
         }
     }
 
+    // --------------------------------------------------------------- audiobooks
+
+    /// <summary>
+    /// Writes all audiobooks of a library. A book in one file becomes one link. One in parts gets a
+    /// link for each, numbered in listening order.
+    /// </summary>
+    private async Task SyncBooksAsync(SyncRun run, string lib, CancellationToken ct)
+    {
+        var files = new List<AudioItem>();
+        await ForEachItemAsync<AudioItem>(
+            run, lib, AudioType, MetadataFields + ",Chapters", string.Empty, null,
+            x =>
+            {
+                files.Add(x);
+                return Task.CompletedTask;
+            },
+            ct).ConfigureAwait(false);
+
+        var usable = files.Where(x => !string.IsNullOrEmpty(x.Id) && !string.IsNullOrWhiteSpace(x.Name)).DistinctBy(x => x.Id).ToList();
+        var albums = (await FetchByIdAsync<AudioItem>(
+                run.Config, "MusicAlbum,Book", MetadataFields, usable.Select(x => x.AlbumId).OfType<string>().Where(x => x.Length > 0).Distinct(), ct)
+            .ConfigureAwait(false)).Where(x => !string.IsNullOrEmpty(x.Id)).DistinctBy(x => x.Id).ToDictionary(x => x.Id!, StringComparer.Ordinal);
+
+        foreach (var parts in usable.GroupBy(BookKey, StringComparer.Ordinal))
+        {
+            ct.ThrowIfCancellationRequested();
+            try
+            {
+                albums.TryGetValue(parts.First().AlbumId ?? string.Empty, out var album);
+                await WriteBookAsync(run, album, InListeningOrder(parts), ct).ConfigureAwait(false);
+            }
+            catch (Exception ex) when (ex is not OperationCanceledException)
+            {
+                run.Report.Failed++;
+                _logger.LogWarning(ex, "Emby Bridge: failed to write an audiobook");
+            }
+        }
+    }
+
+    /// <summary>Files with the same key belong to one book. A file that names no book is one by itself.</summary>
+    private static string BookKey(AudioItem file)
+        => !string.IsNullOrEmpty(file.AlbumId) ? "id|" + file.AlbumId
+            : !string.IsNullOrWhiteSpace(file.Album) ? $"name|{file.Album}|{Authors(file).FirstOrDefault()}"
+            : "file|" + file.Id;
+
+    private static List<AudioItem> InListeningOrder(IEnumerable<AudioItem> parts)
+        => parts.OrderBy(x => x.ParentIndexNumber ?? 0)
+            .ThenBy(x => x.IndexNumber ?? int.MaxValue)
+            .ThenBy(x => Regex.Replace(x.Name!, "[0-9]+", m => m.Value.PadLeft(12, '0')), StringComparer.OrdinalIgnoreCase)
+            .ToList();
+
+    private static List<string> Authors(AudioItem item)
+    {
+        var names = Names(item.AlbumArtists);
+        return names.Count > 0 ? names : (item.Artists ?? []).Where(x => !string.IsNullOrWhiteSpace(x)).ToList();
+    }
+
+    private static List<string> Names(List<NamedItem>? people)
+        => (people ?? []).Select(x => x.Name).OfType<string>().Where(x => !string.IsNullOrWhiteSpace(x)).ToList();
+
+    private static async Task WriteBookAsync(SyncRun run, AudioItem? album, List<AudioItem> parts, CancellationToken ct)
+    {
+        var first = parts[0];
+        var authors = album is null ? [] : Authors(album);
+        var name = new[] { album?.Name, first.Album, first.Name }.First(x => !string.IsNullOrWhiteSpace(x))!;
+        var book = new BookDetails
+        {
+            Title = name,
+            Book = name,
+            Authors = authors.Count > 0 ? authors : Authors(first),
+            Narrators = Names(first.Composers),
+            Genres = album?.Genres.Count > 0 ? album.Genres : first.Genres,
+            Year = album?.ProductionYear ?? first.ProductionYear,
+            Overview = string.IsNullOrEmpty(album?.Overview) ? first.Overview : album.Overview
+        };
+
+        // Another edition can have the same title and author.
+        var folderName = Shorten(Sanitize(book.Authors.Count > 0 ? $"{name} - {book.Authors[0]}" : name));
+        if (!run.BookFolders.Add(folderName))
+        {
+            folderName += $" [{Sanitize(album?.Id ?? first.Id!)}]";
+            run.BookFolders.Add(folderName);
+        }
+
+        var title = Path.Combine(BooksFolder, folderName);
+        var dir = Path.Combine(run.Config.SyncDirectory, title);
+        var bookFile = Path.Combine(dir, BookFolder.BookFile);
+        var single = parts.Count == 1;
+        for (var i = 0; i < parts.Count; i++)
+        {
+            var file = parts[i];
+            var fileName = single
+                ? folderName
+                : Shorten((i + 1).ToString("D3", CultureInfo.InvariantCulture) + " - " + Sanitize(file.Name!));
+            var path = Path.Combine(dir, fileName + ".strm");
+            var shown = single ? folderName : $"{folderName}: {file.Name}";
+            if (!await WriteLinkAsync(run, AudioType, path, file.Id!, title, shown, ct).ConfigureAwait(false))
+            {
+                continue;
+            }
+
+            var details = book with
+            {
+                Title = single ? name : file.Name!,
+                Overview = single ? book.Overview : null,
+                Part = single ? null : i + 1,
+                Ticks = file.RunTimeTicks,
+                Chapters = (file.Chapters ?? [])
+                    .Where(x => x.MarkerType is null or "Chapter")
+                    .Select((x, n) => (x.StartPositionTicks, string.IsNullOrWhiteSpace(x.Name) ? $"Chapter {n + 1}" : x.Name)).ToList()
+            };
+            await WriteNfoAsync(run, Path.ChangeExtension(path, ".nfo"), Serialize(details.ToXml(Clean)), title, true, ct).ConfigureAwait(false);
+        }
+
+        if (!single)
+        {
+            Directory.CreateDirectory(dir);
+            await WriteNfoAsync(run, bookFile, Serialize(book.ToXml(Clean)), title, true, ct).ConfigureAwait(false);
+        }
+        else if (File.Exists(bookFile))
+        {
+            File.Delete(bookFile);
+            run.Changed.Add(title);
+        }
+
+        var cover = album?.ImageTags.ContainsKey("Primary") == true ? album : first;
+        run.QueueArtwork(cover.Id!, title, cover.ImageTags, []);
+    }
+
+    /// <summary>Keeps a name within what file systems allow, with room for an extension.</summary>
+    private static string Shorten(string name)
+    {
+        const int Limit = 200; // bytes
+        if (Encoding.UTF8.GetByteCount(name) <= Limit)
+        {
+            return name;
+        }
+
+        var kept = new StringBuilder();
+        var size = 0;
+        foreach (var rune in name.EnumerateRunes())
+        {
+            size += rune.Utf8SequenceLength;
+            if (size > Limit)
+            {
+                break;
+            }
+
+            kept.Append(rune);
+        }
+
+        return kept.ToString().TrimEnd(' ', '.');
+    }
+
     // ----------------------------------------------------------------- removals
 
     /// <summary>
@@ -498,7 +675,7 @@ public class LibrarySyncTask : IScheduledTask
             return;
         }
 
-        foreach (var folder in new[] { MoviesFolder, ShowsFolder })
+        foreach (var folder in new[] { MoviesFolder, ShowsFolder, BooksFolder })
         {
             var root = Path.Combine(run.Config.SyncDirectory, folder);
             if (!Directory.Exists(root))
@@ -574,7 +751,7 @@ public class LibrarySyncTask : IScheduledTask
         var present = new HashSet<string>(StringComparer.Ordinal);
         foreach (var batch in ids.Distinct(StringComparer.Ordinal).Chunk(IdBatch))
         {
-            var answer = await FetchByIdAsync<TitleProbe>(run.Config, "Movie,Episode", string.Empty, [control, .. batch], ct).ConfigureAwait(false);
+            var answer = await FetchByIdAsync<TitleProbe>(run.Config, "Movie,Episode,Audio", string.Empty, [control, .. batch], ct).ConfigureAwait(false);
             var found = answer.Select(x => x.Id).OfType<string>().ToHashSet(StringComparer.Ordinal);
             if (!found.Contains(control))
             {
@@ -622,7 +799,7 @@ public class LibrarySyncTask : IScheduledTask
 
         foreach (var (path, oldId, newId, title) in run.Contested.Where(x => !present.Contains(x.OldId)))
         {
-            await File.WriteAllTextAsync(path, StreamLink.Build(run.BaseUrl, newId), ct).ConfigureAwait(false);
+            await File.WriteAllTextAsync(path, StreamLink.Build(run.BaseUrl, newId, title.StartsWith(BooksFolder + Path.DirectorySeparatorChar, StringComparison.Ordinal)), ct).ConfigureAwait(false);
             await RemoveEarlierFileAsync(run, newId, path, ct).ConfigureAwait(false);
             run.Files.Remove(oldId);
             run.Changed.Add(title);
@@ -717,7 +894,7 @@ public class LibrarySyncTask : IScheduledTask
             return false;
         }
 
-        var link = StreamLink.Build(run.BaseUrl, itemId);
+        var link = StreamLink.Build(run.BaseUrl, itemId, type == AudioType);
         var current = File.Exists(path) ? await File.ReadAllTextAsync(path, ct).ConfigureAwait(false) : null;
         if (string.Equals(current, link, StringComparison.Ordinal))
         {
@@ -1073,6 +1250,9 @@ public class LibrarySyncTask : IScheduledTask
         /// <summary>Gets the folder names of series, by Emby id.</summary>
         public Dictionary<string, string> SeriesFolders { get; } = new(StringComparer.Ordinal);
 
+        /// <summary>Gets the folder names of the audiobooks seen in this run.</summary>
+        public HashSet<string> BookFolders { get; } = new(StringComparer.Ordinal);
+
         /// <summary>Gets the ids of series that had no folder.</summary>
         public List<string> NewSeries { get; } = new();
 
@@ -1107,6 +1287,7 @@ public class LibrarySyncTask : IScheduledTask
             ClaimedIds.Clear();
             SeriesFolders.Clear();
             NewSeries.Clear();
+            BookFolders.Clear();
             Contested.Clear();
             Artwork.Clear();
             Processed = 0;

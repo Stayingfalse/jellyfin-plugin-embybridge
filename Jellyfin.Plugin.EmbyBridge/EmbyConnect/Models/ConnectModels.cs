@@ -269,6 +269,50 @@ public class EpisodeItem
     public DateTime? PremiereDate { get; set; }
 }
 
+/// <summary>An audiobook file, or the album that stands for a whole book. Emby lists audiobooks the way it lists music.</summary>
+public class AudioItem : MovieItem
+{
+    /// <summary>Gets or sets the title of the book.</summary>
+    [JsonPropertyName("Album")]
+    public string? Album { get; set; }
+
+    /// <summary>Gets or sets the id of the book.</summary>
+    [JsonPropertyName("AlbumId")]
+    public string? AlbumId { get; set; }
+
+    /// <summary>Gets or sets the authors.</summary>
+    [JsonPropertyName("AlbumArtists")]
+    public List<NamedItem>? AlbumArtists { get; set; }
+
+    /// <summary>Gets or sets the performers: the authors again, or the narrators.</summary>
+    [JsonPropertyName("Artists")]
+    public List<string>? Artists { get; set; }
+
+    /// <summary>Gets or sets the composers, where audiobook tools put the narrators.</summary>
+    [JsonPropertyName("Composers")]
+    public List<NamedItem>? Composers { get; set; }
+
+    /// <summary>Gets or sets the disc number.</summary>
+    [JsonPropertyName("ParentIndexNumber")]
+    public int? ParentIndexNumber { get; set; }
+
+    /// <summary>Gets or sets the track number.</summary>
+    [JsonPropertyName("IndexNumber")]
+    public int? IndexNumber { get; set; }
+
+    /// <summary>Gets or sets the chapters within the file.</summary>
+    [JsonPropertyName("Chapters")]
+    public List<EmbyChapter>? Chapters { get; set; }
+}
+
+/// <summary>A person, as Emby mentions one in other items.</summary>
+public class NamedItem
+{
+    /// <summary>Gets or sets the name.</summary>
+    [JsonPropertyName("Name")]
+    public string? Name { get; set; }
+}
+
 /// <summary>A paged items envelope (from Users/{id}/Items and Users/{id}/Views).</summary>
 /// <typeparam name="T">The item type.</typeparam>
 public class ItemsResult<T>

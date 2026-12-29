@@ -22,6 +22,7 @@ against a mock Emby server, not yet with a live account on 12.4).
    - TV (lean): `Series (Year)/tvshow.nfo` + `Season NN/… SxxEyy.strm`; no per-episode
      `.nfo`/artwork — Jellyfin scrapes detail from the series ids. Scales to ~200k+
      episodes. ✅ built + endpoints/layout validated live
+   - Audiobooks: a folder per book in `Audiobooks`, see [below](#audiobooks).
 3. **Range-aware playback relay** — `GET /EmbyBridge/Stream/{itemId}`, item-type
    agnostic (movies + episodes), signed links, expired Emby logins renewed during playback. ✅ built; upstream returns HTTP 206 for ranged requests
 
@@ -66,8 +67,18 @@ Restart Jellyfin. The plugin appears under **Dashboard → Plugins → Emby Brid
 its config page drives Emby Connect sign-in, server + library selection, and the
 sync runs daily, or with **Sync now** on that page.
 
-Then add **two** Jellyfin libraries: a *Movies* library on the `Movies` subfolder of the
+Then add Jellyfin libraries for what you sync: a *Movies* library on the `Movies` subfolder of the
 sync directory and a *Shows* library on its `Shows` subfolder.
+
+### Audiobooks
+
+Emby libraries of the types *Audiobooks* and *Books* go to the `Audiobooks` subfolder, apart from films
+and series. Add a Jellyfin library of the type **Books** on it. Only audiobooks are bridged, not e-books.
+
+- A book in one file is one item, with its chapters where Emby knows them.
+- A book in parts is a folder with the parts in listening order. Each part keeps its own position.
+- Title, authors, narrators, year, genres, description and cover come from Emby.
+- When Emby cannot play a book, playback just fails: the message videos below are for video only.
 
 ### Large libraries
 

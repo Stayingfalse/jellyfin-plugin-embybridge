@@ -42,15 +42,16 @@ public sealed class StreamRelay
         _logger = logger;
     }
 
-    /// <summary>Answers a player's request for an item's video.</summary>
+    /// <summary>Answers a player's request for an item's video or sound.</summary>
     /// <param name="itemId">The Emby item id.</param>
+    /// <param name="audio">Whether the item is sound only.</param>
     /// <param name="context">The player's request.</param>
     /// <param name="cancellationToken">Cancelled when the player goes away.</param>
     /// <returns>A task that completes when the video, or the requested part, has been sent.</returns>
-    public async Task RunAsync(string itemId, HttpContext context, CancellationToken cancellationToken)
+    public async Task RunAsync(string itemId, bool audio, HttpContext context, CancellationToken cancellationToken)
     {
         var range = context.Request.Headers.Range.ToString();
-        var upstream = await OpenAsync(itemId, string.IsNullOrEmpty(range) ? null : range, OpenWindow, cancellationToken)
+        var upstream = await OpenAsync(itemId, audio, string.IsNullOrEmpty(range) ? null : range, OpenWindow, cancellationToken)
             .ConfigureAwait(false);
         if (upstream is null)
         {
@@ -77,7 +78,7 @@ public sealed class StreamRelay
 
                 upstream.Dispose();
                 var watch = Stopwatch.StartNew();
-                var next = await OpenAsync(itemId, $"bytes={start + sent}-{start + length - 1}", ReopenWindow, cancellationToken)
+                var next = await OpenAsync(itemId, audio, $"bytes={start + sent}-{start + length - 1}", ReopenWindow, cancellationToken)
                     .ConfigureAwait(false);
                 if (next is null || !Continues(next, start + sent, total))
                 {
@@ -147,7 +148,7 @@ public sealed class StreamRelay
 
     // Keeps trying for the given time. Null when Emby did not answer properly by then.
     private async Task<HttpResponseMessage?> OpenAsync(
-        string itemId, string? range, TimeSpan window, CancellationToken cancellationToken)
+        string itemId, bool audio, string? range, TimeSpan window, CancellationToken cancellationToken)
     {
         var watch = Stopwatch.StartNew();
         var pause = TimeSpan.FromMilliseconds(500);
@@ -155,7 +156,7 @@ public sealed class StreamRelay
         {
             try
             {
-                var response = await SendAsync(itemId, range, cancellationToken).ConfigureAwait(false);
+                var response = await SendAsync(itemId, audio, range, cancellationToken).ConfigureAwait(false);
                 if ((int)response.StatusCode < 500)
                 {
                     return response;
@@ -180,7 +181,7 @@ public sealed class StreamRelay
         }
     }
 
-    private async Task<HttpResponseMessage> SendAsync(string itemId, string? range, CancellationToken cancellationToken)
+    private async Task<HttpResponseMessage> SendAsync(string itemId, bool audio, string? range, CancellationToken cancellationToken)
     {
         var c = Plugin.Instance!.Configuration;
         var token = c.AccessToken;
@@ -199,7 +200,7 @@ public sealed class StreamRelay
             using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
             timeout.CancelAfter(HeaderTimeout);
             using var request = new HttpRequestMessage(
-                HttpMethod.Get, $"{c.ServerUrl}/emby/Videos/{Uri.EscapeDataString(itemId)}/stream?Static=true");
+                HttpMethod.Get, $"{c.ServerUrl}/emby/{(audio ? "Audio" : "Videos")}/{Uri.EscapeDataString(itemId)}/stream?Static=true");
             request.Headers.TryAddWithoutValidation("X-Emby-Token", accessToken);
             if (range is not null)
             {

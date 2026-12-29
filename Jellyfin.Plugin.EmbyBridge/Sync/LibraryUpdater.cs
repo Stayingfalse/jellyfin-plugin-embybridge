@@ -4,6 +4,7 @@ using System.IO;
 using System.Linq;
 using System.Threading;
 using System.Threading.Tasks;
+using Jellyfin.Plugin.EmbyBridge.Books;
 using Jellyfin.Plugin.EmbyBridge.ScheduledTasks;
 using MediaBrowser.Controller.Entities;
 using MediaBrowser.Controller.Library;
@@ -127,10 +128,21 @@ public class LibraryUpdater
 
     private async Task<Outcome> ApplyAsync(string path, MetadataRefreshOptions options, CancellationToken ct)
     {
-        // A film is known by its file, a series by its folder.
-        var isMovie = string.Equals(
-            Path.GetFileName(Path.GetDirectoryName(path)), LibrarySyncTask.MoviesFolder, StringComparison.Ordinal);
+        // A film is known by its file, a series by its folder. An audiobook can be either.
+        var kind = Path.GetFileName(Path.GetDirectoryName(path));
         var movieFile = Path.Combine(path, Path.GetFileName(path) + ".strm");
+        var isMovie = string.Equals(kind, LibrarySyncTask.MoviesFolder, StringComparison.Ordinal);
+        if (string.Equals(kind, LibrarySyncTask.BooksFolder, StringComparison.Ordinal))
+        {
+            var single = _library.FindByPath(movieFile, false);
+            isMovie = Directory.Exists(path) ? BookFolder.SingleLink(Directory.EnumerateFiles(path)) is not null : single is not null;
+            if ((isMovie ? _library.FindByPath(path, true) : single) is { } former)
+            {
+                // It has become a book in parts, or the other way round.
+                _library.DeleteItem(former, new DeleteOptions { DeleteFileLocation = false }, true);
+            }
+        }
+
         var item = isMovie ? _library.FindByPath(movieFile, false) : _library.FindByPath(path, true);
 
         if (isMovie ? !File.Exists(movieFile) : !Directory.Exists(path))
@@ -207,7 +219,7 @@ public class LibraryUpdater
         public MonitorHold(ILibraryMonitor monitor, string syncDirectory)
         {
             _monitor = monitor;
-            _paths = [Path.Combine(syncDirectory, LibrarySyncTask.MoviesFolder), Path.Combine(syncDirectory, LibrarySyncTask.ShowsFolder)];
+            _paths = [Path.Combine(syncDirectory, LibrarySyncTask.MoviesFolder), Path.Combine(syncDirectory, LibrarySyncTask.ShowsFolder), Path.Combine(syncDirectory, LibrarySyncTask.BooksFolder)];
             foreach (var path in _paths)
             {
                 monitor.ReportFileSystemChangeBeginning(path);

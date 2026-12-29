@@ -220,6 +220,14 @@ Full v1 pipeline validated live 2026-12 (same account):
   of their parent, the whole library. Removals go first so that the new title inherits watched status.
   More than 1000 titles, or a run that was killed, leads to a normal library scan.
 
+- **Audiobooks (1.6):** Emby lists them like music: `Audio` items with an `AlbumId`. Jellyfin 12.4 follows
+  `.strm` links for videos only and hides some books in parts, so `Books/BookResolver` recognises the
+  folders, `BookLinkProvider` restores the link (Jellyfin does not store it for audiobooks), `BookDetailsProvider` supplies the metadata (Jellyfin reads no `.nfo` for audiobooks) and
+  `BridgeMediaSourceManager` swaps in the link for the server's own requests. Links carry `&type=audio`,
+  because Emby serves sound from `/Audio/{id}/stream`. A changed book library is read whole, since one new
+  file can turn a single-file book into one in parts. Tested against a mock Emby only.
+- **Tests:** `tests/run.sh` runs the built plugin in the real Jellyfin image against `tests/emby.py`, a mock.
+
 ## v2 roadmap (still playback-only)
 
 - Not wanted: copying or syncing watch history from Emby. Watched status lives in Jellyfin only.

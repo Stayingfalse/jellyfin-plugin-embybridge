@@ -5,6 +5,9 @@ namespace Jellyfin.Plugin.EmbyBridge.EmbyConnect.Models;
 /// <summary>An Emby item with the details of its file(s), from Users/{id}/Items/{itemId}.</summary>
 public class PlayableItem
 {
+    /// <summary>Gets or sets the kind of item: Movie, Episode or Audio.</summary>
+    public string? Type { get; set; }
+
     /// <summary>Gets or sets the item's files. More than one when the title has several versions.</summary>
     public List<EmbyMediaSource> MediaSources { get; set; } = new();
 
@@ -17,6 +20,9 @@ public class EmbyChapter
 {
     /// <summary>Gets or sets where it starts.</summary>
     public long StartPositionTicks { get; set; }
+
+    /// <summary>Gets or sets the title.</summary>
+    public string? Name { get; set; }
 
     /// <summary>Gets or sets the kind: Chapter, IntroStart, IntroEnd or CreditsStart.</summary>
     public string? MarkerType { get; set; }

@@ -81,10 +81,10 @@ public sealed class BridgeMediaSourceManager : IMediaSourceManager, IDisposable
         if (allowMediaProbe)
         {
             // Players ask with a user when someone presses play; the server's own helpers do not.
-            var (ready, fault) = await _details.EnsureAsync((Video)item, embyId, user is not null, cancellationToken).ConfigureAwait(false);
+            var (ready, fault) = await _details.EnsureAsync(item, embyId, user is not null, cancellationToken).ConfigureAwait(false);
             if (user is not null)
             {
-                if (fault is not null)
+                if (fault is not null && item is Video) // the messages are videos
                 {
                     _notices.Show(item.Id, user.Id, fault.Value);
                     return await GetNoticeAsync(item, fault.Value, cancellationToken).ConfigureAwait(false);
@@ -98,6 +98,19 @@ public sealed class BridgeMediaSourceManager : IMediaSourceManager, IDisposable
 
         var sources = await _inner.GetPlaybackMediaSources(item, user, allowMediaProbe, enablePathSubstitution, cancellationToken)
             .ConfigureAwait(false);
+
+        if (item is AudioBook && PlaybackDetails.GetLink(item) is { } link)
+        {
+            // Jellyfin follows links for videos only. Players keep asking Jellyfin for the sound, and
+            // only the server gets to see the link.
+            foreach (var source in user is null ? sources : [])
+            {
+                source.Path = await _details.ToInternalAsync(link, cancellationToken).ConfigureAwait(false);
+                source.Protocol = MediaProtocol.Http;
+            }
+
+            return sources;
+        }
 
         foreach (var source in sources)
         {
